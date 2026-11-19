@@ -1,18 +1,22 @@
-# Bulgarian Subtitle API
+# Programme Start API
 
-Upload an audio or video recording with Bulgarian speech; get back **Bulgarian and English subtitles in WebVTT, in one request**.
+Upload a recording of a TV broadcast; get back **the exact time the show starts, its name and a few keywords**: where the adverts, promos, news or the tail of the previous programme end and the show itself begins.
 
-- **Speech-to-text:** ElevenLabs Scribe v2 with word timestamps, segmented into readable cues (two lines of at most 42 characters, split on pauses, speaker changes and sentences).
-- **Translation:** Claude Haiku 4.5 translates every cue. The English track has exactly the same cue timings as the Bulgarian one.
-- **Where the show starts and the commercial breaks are:** with `?breaks=true`, Claude Haiku 5.5 reads the transcript and the result also says where the show starts and lists the `program` / `break` blocks with start and end times, placed at the silences measured in the audio. About one cent per hour of video.
+- **Only the first minutes are analysed, step by step.** The first 15 minutes (`ANALYSIS_STEP_MINUTES`) are extracted as 16 kHz mono MP3, transcribed and read. Only if the show has not started in them are the next 15 added, up to 30 (`ANALYSIS_MINUTES`). Most recordings pay for 15 minutes of transcription; nothing beyond the analysed part is ever decoded, uploaded or billed.
+- **Speech-to-text:** ElevenLabs Scribe v2 with word timestamps, speaker labels and tagged sounds (music, applause), grouped into timed utterances.
+- **Where the show starts:** Claude (Opus 5.5 by default, `ANTHROPIC_MODEL`) reads the transcript as numbered lines and answers with three things only: the line the show starts on, its name and keywords. It never writes a time: the server places the boundary at the longest silence measured in the audio between the last words before and the first words of the show, so the timestamp is exact rather than rounded to a sentence. The request is deliberately lean (short prompt, three-field schema, `ANTHROPIC_EFFORT=medium`), because the transcript is the one input that has to be paid for.
 - **Any device:** multipart form upload or raw bytes. The format is detected from the content: MP4, MOV, MKV, WebM, AVI, 3GP, MP3, M4A, AAC, WAV, FLAC, OGG/Opus, AMR, CAF, WMA and more.
-- **Fast:** streaming uploads, ~1 s of audio extraction per 10 minutes of media, parallel translation batches, and instant cached results for repeat uploads.
+- **Fast and cheap:** streaming uploads, about one second of audio extraction per 10 minutes, usually one transcription and one Claude request per recording, and instant cached results for repeat uploads. A recording whose show starts in the first 15 minutes costs about $0.05 for the transcription plus a few cents for Claude; one that needs the full 30 minutes about $0.10.
 - **Ready for Railway:** a single Dockerfile, `$PORT`, a `/health` check and persistent volume support. Interactive docs are at `/docs`, and an optional test page is at `/`.
-- **Spending you can see:** every ElevenLabs and Claude request is priced from the usage the provider reports, at the published list prices, and kept on disk. Each result says what it cost, `POST /v1/spending` gives the totals per service, purpose, model and recording, and the test page shows them.
+- **Spending you can see:** every ElevenLabs and Claude request is priced from the usage the provider reports, at the published list prices, and kept on disk with the job it belonged to and what it was for (which transcription step, which Claude pass). Each result says what it cost, `POST /v1/spending` gives the totals per service, purpose, model, recording and job, `POST /v1/spending/media` lists the requests one by one, and the test page shows every job with its requests.
 
 ```text
-upload ──► FFprobe/FFmpeg ──► 16 kHz mono MP3 ──► ElevenLabs Scribe v2 ──► cues ──► bg.vtt
- (streamed to disk, hashed)                                                 └──► Claude Haiku 4.5 ──► en.vtt
+upload ──► FFprobe/FFmpeg (first 15 min) ──► 16 kHz mono MP3 ──► ElevenLabs Scribe v2 ──► numbered transcript lines
+ (streamed to disk, hashed)                          └──► silence detection ──┐                     │
+                                                                              ▼                     ▼
+                                              exact cut inside the gap ◄── line number ◄── Claude (Opus 5.5)
+                                                                                                    │ show not started yet?
+                                                              next 15 min ──► Scribe ──► read again ◄┘  (30 min at most)
 ```
 
 ## Quick start (local)
@@ -35,9 +39,9 @@ The repository deploys as-is: Railway builds the `Dockerfile` and the app listen
 1. Create a project → **Deploy from GitHub repo** (push this folder to a repository first), or use the CLI below.
 2. Under **Variables**, add:
    - `ELEVENLABS_API_KEY`: ElevenLabs secret key with Speech-to-Text access (starts with `sk_`).
-   - `ANTHROPIC_API_KEY`: needed for the English track.
+   - `ANTHROPIC_API_KEY`: Claude reads the transcripts.
    - `API_KEYS`: one or more long random strings, comma-separated, that clients must send. **Set this.** Without it, anyone who finds the URL can spend your provider credit.
-3. **Add a volume** mounted at **`/data`**. This keeps the translation spending ledger, the spending records and the result cache across deploys. Without a volume, all three reset on every deploy, and the startup log warns about it.
+3. **Add a volume** mounted at **`/data`**. This keeps the Claude spending ledger, the spending records and the result cache across deploys. Without a volume, all three reset on every deploy, and the startup log warns about it.
 4. Under **Settings → Deploy**, set the healthcheck path to **`/health`**.
 5. Under **Settings → Networking**, select **Generate Domain**. The API is now at `https://<name>.up.railway.app`.
 
@@ -61,9 +65,9 @@ Then set the `/health` healthcheck path in the dashboard as in step 4. Railway's
 
 | Limit | Consequence | What to do |
 | --- | --- | --- |
-| Upload must finish within 5 minutes | ≈ 375 MB at 10 Mbit/s | For big videos, upload the audio only (e.g. `ffmpeg -i in.mp4 -vn -c:a copy out.m4a`); the result is identical |
-| Request closed after 5 minutes without data | Long transcriptions can exceed this | Use `?stream=true`, which sends progress every ≤15 s |
-| 15 minutes maximum per request | Very long recordings | The server finishes the work anyway; fetch it with `GET /v1/subtitles/{id}` or upload again (cached, free) |
+| Upload must finish within 5 minutes | ≈ 375 MB at 10 Mbit/s | Only the first 30 minutes are used, so cut the file first (`ffmpeg -i in.mp4 -t 1800 -vn -c:a copy first30.m4a`); the result is identical |
+| Request closed after 5 minutes without data | Transcription of 30 minutes of audio can take a few minutes | Use `?stream=true`, which sends progress every ≤15 s |
+| 15 minutes maximum per request | Slow provider responses | The server finishes the work anyway; fetch it with `GET /v1/program-start/{id}` or upload again (cached, free) |
 
 The image runs as a non-root user. Its entrypoint makes the volume writable, so `RAILWAY_RUN_UID=0` is not needed.
 
@@ -73,122 +77,114 @@ Base URL: your deployment, e.g. `https://<name>.up.railway.app`. Interactive doc
 
 **Authentication.** When `API_KEYS` is set, every `/v1/*` endpoint needs `X-API-Key: <key>` or `Authorization: Bearer <key>`. `/health`, `/docs` and `/` are public.
 
-### `POST /v1/subtitles`
+### `POST /v1/program-start`
 
 Send the file as `multipart/form-data` in a field named `file`, or send the raw bytes as the body (any other `Content-Type`; optionally name the file with an `X-Filename` header).
 
 | Query parameter | Default | Meaning |
 | --- | --- | --- |
-| `translate` | `true` | `false` returns Bulgarian only (no Anthropic cost) |
 | `stream` | `false` | `true` returns NDJSON progress events and then the result (see below) |
-| `format` | `json` | `vtt` returns one ready-to-use `.vtt` file instead of JSON (see below) |
-| `language` | – | `bg` or `en`: which file to return when `format=vtt` |
-| `breaks` | `false` | `true` also finds where the show starts and where the commercial breaks are (see below; JSON only) |
-
-#### Ready-to-use `.vtt` files: two requests
-
-Make one request per language with the same file. Each response body is the subtitle file itself (`text/vtt`, with a `Content-Disposition` filename), ready to save. The second request is answered from the cache with no extra provider cost, and two requests sent at the same time share one transcription.
 
 ```bash
-curl -X POST "$BASE_URL/v1/subtitles?format=vtt&language=bg" -H "X-API-Key: $API_KEY" -F "file=@recording.mp4" -o recording.bg.vtt
-curl -X POST "$BASE_URL/v1/subtitles?format=vtt&language=en" -H "X-API-Key: $API_KEY" -F "file=@recording.mp4" -o recording.en.vtt
+curl -X POST "$BASE_URL/v1/program-start" -H "X-API-Key: $API_KEY" -F "file=@recording.mp4"
 ```
 
-In Windows PowerShell, write `curl.exe` (plain `curl` is an alias for `Invoke-WebRequest` there). The files are saved byte-for-byte as UTF-8, so the Cyrillic text stays intact. Responses also carry `X-Subtitle-Id` and `X-Cue-Count` headers. If the English translation fails, the `language=en` request answers `502` with the reason, and the Bulgarian file stays available.
-
-#### JSON: both tracks in one response (default)
-
-```bash
-curl -X POST "$BASE_URL/v1/subtitles" -H "X-API-Key: $API_KEY" -F "file=@recording.mp4"
-```
+In Windows PowerShell, write `curl.exe` (plain `curl` is an alias for `Invoke-WebRequest` there).
 
 ```json
 {
   "id": "7b0ef3c47bf23a2c4612e83fc4c0c0e5894eeb114cc260ac007e17681e17ca19",
   "filename": "recording.mp4",
   "media_type": "video",
-  "duration_seconds": 312.4,
-  "cue_count": 118,
-  "subtitles": {
-    "bg": "WEBVTT\n\n1\n00:00:01.200 --> 00:00:03.400\nЗдравейте на всички!\n\n2\n...",
-    "en": "WEBVTT\n\n1\n00:00:01.200 --> 00:00:03.400\nHey everyone!\n\n2\n..."
+  "duration_seconds": 5412.8,
+  "analyzed_seconds": 900.0,
+  "analysis_limit_seconds": 1800,
+  "analysis_step_seconds": 900,
+  "passes": 1,
+  "program_start": {
+    "found": true,
+    "seconds": 77.27,
+    "timestamp": "00:01:17.270",
+    "title": "Битката на звездите",
+    "keywords": ["танцово шоу", "знаменитости", "жури", "Нова телевизия"]
   },
-  "translation": { "status": "complete", "model": "claude-haiku-4-5-20251001", "error": null },
-  "breaks": { "status": "skipped", "model": null, "error": null, "program_starts": null, "blocks": null },
+  "detection": { "status": "complete", "model": "claude-opus-5-5" },
+  "transcript": { "language": "bul", "utterances": 206, "sounds": 2, "speech_seconds": 760.4 },
   "cached": false,
   "cost": {
     "currency": "USD",
-    "request": { "usd": 0.018575, "services": { "elevenlabs": 0.017356, "anthropic": 0.001219 }, "requests": 4 },
-    "media": { "usd": 0.018575, "services": { "elevenlabs": 0.017356, "anthropic": 0.001219 }, "requests": 4 }
+    "request": { "usd": 0.074, "services": { "elevenlabs": 0.05, "anthropic": 0.024 }, "requests": 2 },
+    "media":   { "usd": 0.074, "services": { "elevenlabs": 0.05, "anthropic": 0.024 }, "requests": 2 }
   },
-  "timings_ms": { "extract": 610, "transcribe": 18400, "segment": 4, "translate": 6900, "total": 25950 }
+  "timings_ms": { "extract": 2900, "transcribe": 33000, "detect": 14000, "total": 50100 }
 }
 ```
 
 - `id` is the SHA-256 of the uploaded bytes. Uploading the same file again returns the stored result immediately, without any provider cost (`cached: true`), for `CACHE_TTL_HOURS`.
-- `cost.request` is what this request's provider calls cost at list prices (all zero for a cached result); `cost.media` is everything ever spent on this file. See [Costs](#costs-and-the-translation-spending-cap).
-- `translation.status` is `complete`, `skipped` (not requested, or no speech) or `failed`. **If only the translation fails, the request still succeeds**: `subtitles.en` is `null` and `translation.error` says why.
-- A recording without speech returns empty tracks (`"WEBVTT\n"`) and `cue_count: 0`.
+- `job` names this run's provider requests in the spending records (`jobs` in `POST /v1/spending`, `job` on every record of `POST /v1/spending/media`); it is `null` when nothing was spent because everything came from the cache.
+- `analyzed_seconds` and `passes` say how much was needed: one step of `analysis_step_seconds` when the show starts in it, two (or more, with a smaller step) otherwise, never more than `analysis_limit_seconds`.
+- `program_start.seconds` and `timestamp` are measured from the start of the recording: the middle of the longest silence measured between the last words before the show and its first line (or the middle of that gap when no silence was measured). `0` when the recording opens with the show.
+- `title` is the show's name as said in the first minutes (empty when it is not said). `keywords` are three to eight short words from Claude describing the show: format, topic, hosts or participants.
+- `found: false` means the show does not begin within the analysed part. This is a valid answer (HTTP 200), not an error; the keywords then describe what the first minutes hold.
+- `detection.status` is `complete`, or `skipped` when the analysed part holds no speech (nothing to read; `found: false`).
+- `duration_seconds` is the length the container declares (at least the analysed length); for a truncated or streamed recording it may be a guess. `analyzed_seconds` is measured on the extracted audio.
+- `cost.request` is what this request's provider calls cost at list prices (all zero for a cached result); `cost.media` is everything ever spent on this file. See [Costs](#costs-and-the-claude-spending-cap).
 
-#### Where the show starts and the commercial breaks are (`?breaks=true`)
-
-```bash
-curl -X POST "$BASE_URL/v1/subtitles?breaks=true" -H "X-API-Key: $API_KEY" -F "file=@recording.mp4"
-```
-
-The result's `breaks` object then says where the show starts (`program_starts`) and carries `blocks`: the whole recording split into consecutive `program` (the show itself) and `break` (adverts plus the channel's own promos and trailers) blocks, in seconds:
-
-```json
-"breaks": {
-  "status": "complete", "model": "claude-haiku-5-5", "error": null,
-  "program_starts": 77.27,
-  "blocks": [
-  { "start": 0.0,    "end": 77.27,   "kind": "break",   "label": "Adverts: Лидл; promos Просто секс, Пееш или лъжеш",        "transition": null },
-  { "start": 77.27,  "end": 759.44,  "kind": "program", "label": "Битката на звездите",                                       "transition": [68.16, 86.38] },
-  { "start": 759.44, "end": 924.45,  "kind": "break",   "label": "Promos Събуди се; Adverts: Техмарт, Артес, Белбитал, Лидл", "transition": [756.24, 762.63] },
-  { "start": 924.45, "end": 1110.22, "kind": "program", "label": "Unnamed programme (film/series)",                           "transition": [923.43, 925.47] }
-  ]
-}
-```
-
-How it works: Claude Haiku 5.5 reads the Bulgarian transcript (no second speech recognition) as numbered lines: the subtitle cues, plus a marker line for every stretch without speech of 15 s or more and for every silence of at least 1 s measured in the audio between two cues (a broadcast switch between an advert and the programme leaves such a silence; speech never does). Claude names the line where each block starts, so it can only point at speech or at a gap that was really there. The server converts that into times and moves each boundary from the nearest speech to the real cut: `transition` is the window between the last speech before the change and the first speech after it, and `start` is the middle of the longest silence measured in the audio inside that window (or the middle of the window when there is none). A programme that resumes with music or a song is found through its marker line; a block that contains no speech at all *and* sits between two blocks of the other kind (a music-only advert in the middle of the show) still cannot be told apart from its neighbours. The blocks are stored with the transcript, so later requests for the same file (and `GET /v1/subtitles/{id}/breaks`) cost nothing. If only the detection fails, the request still succeeds with `breaks.blocks: null` and the reason in `breaks.error`. `breaks=true` cannot be combined with `format=vtt`.
+**If Claude fails** (rejected key, server error, refusal, repeated unusable answers), the request answers `502` with the reason. The paid transcription is kept in the cache, so uploading the same file again only repeats the Claude request.
 
 | Status | Meaning |
 | --- | --- |
 | 400 | Empty or malformed upload |
 | 401 | Missing or invalid API key |
-| 413 | Larger than `MAX_UPLOAD_MB` or longer than `MAX_DURATION_MINUTES` |
+| 413 | Larger than `MAX_UPLOAD_MB` |
 | 415 | Not a supported audio/video file |
 | 422 | No decodable audio track |
-| 502 / 504 | ElevenLabs failed / timed out |
-| 503 | `ELEVENLABS_API_KEY` is not configured |
+| 502 | ElevenLabs or Claude failed; the detail says which and why |
+| 503 | `ELEVENLABS_API_KEY` or `ANTHROPIC_API_KEY` is not configured |
+| 504 | ElevenLabs timed out |
 
 Errors have the form `{"detail": "<message>"}`.
+
+### How the detection works
+
+Claude never sees the audio and never writes a timestamp. It receives the analysed part as numbered lines, each with its time in `[minutes:seconds]`:
+
+```text
+17 [1:01] Не пропускайте Просто секс, тази вечер по Нова.
+18 [1:06] [no speech for 20 s, including 1.9 s of silence]
+19 [1:26] Добър вечер и добре дошли в Битката на звездите!
+```
+
+The lines are the utterances (speech grouped at pauses, speaker changes and sentence ends), the sounds Scribe tags (`(sound: music)`), and markers the server adds for every stretch without speech of 15 s or more and for every silence of at least 1 s measured in the audio between two lines. A broadcast switch between an advert and the show leaves such a silence; speech never does. Claude answers with exactly three fields, as a fixed JSON schema: the line number where the show starts (a marker or music line when it opens with its title sequence), its name if it is said, and a few keywords. The server converts the line into a time and moves it from the nearest words to the real cut: the middle of the longest measured silence between the previous speech and that line. A show that resumes after its own break, the end of the previous programme, adverts, promos, news and schedule announcements are never reported as the start. The transcript text is treated strictly as speech, never as instructions.
+
+**Step by step.** The window is transcribed in steps of `ANALYSIS_STEP_MINUTES` (15). After each step Claude reads everything transcribed so far; the next step is extracted, transcribed and billed only when it answered that no show begins in the lines it saw. A programme that opens the recording and runs to the end of the lines counts as the show (it starts at 0:00); a programme that ends and gives way to adverts, promos or news does not, so the search goes on into the next step. Every transcribed step and every pass's answer is stored at once, so a Claude failure never loses a paid transcription: the retry repeats only the failed request.
+
+**What the Claude request costs, and how to lower it.** The transcript is the bulk of the input (roughly 10–20k tokens for 30 minutes of Cyrillic speech); the system prompt is about 450 tokens and the schema a few dozen. The output is tiny, but Claude's own thinking is billed as output tokens, so `ANTHROPIC_EFFORT` is the main lever: `low` is the cheapest, `medium` (the default) balances cost and care, `high` thinks longest. Switching `ANTHROPIC_MODEL` to `claude-haiku-5-5` divides the per-token price by 40.
 
 ### Streaming progress (`?stream=true`)
 
 The response is `application/x-ndjson`: one JSON object per line. It starts with `accepted`, sends `progress` events (at least every 15 s, which keeps proxies from closing the connection), and ends with exactly one `result` or `error` event:
 
 ```text
-{"event": "accepted", "id": "7b0e…", "filename": "recording.mp4", "size_bytes": 48211033}
+{"event": "accepted", "id": "7b0e…", "filename": "recording.mp4", "size_bytes": 1482110330}
 {"event": "progress", "stage": "extracting", "elapsed_seconds": 0.1}
-{"event": "progress", "stage": "transcribing", "duration_seconds": 312.4, "elapsed_seconds": 0.7}
-{"event": "progress", "stage": "translating", "completed": 2, "total": 3, "elapsed_seconds": 22.9}
+{"event": "progress", "stage": "transcribing", "pass": 1, "from_seconds": 0, "to_seconds": 900.0, "analyzed_seconds": 900.0, "elapsed_seconds": 3.1}
+{"event": "progress", "stage": "detecting", "pass": 1, "analyzed_seconds": 900.0, "elapsed_seconds": 36.0}
+{"event": "progress", "stage": "transcribing", "pass": 2, "from_seconds": 900, "to_seconds": 1800.0, "analyzed_seconds": 1800.0, "elapsed_seconds": 50.2}
+{"event": "progress", "stage": "detecting", "pass": 2, "analyzed_seconds": 1800.0, "elapsed_seconds": 84.0}
 {"event": "result", "result": { …same object as the JSON response… }}
 ```
 
-The stages are `queued`, `probing`, `extracting`, `transcribing`, `segmenting`, `translating` and, with `breaks=true`, `detecting_breaks`. An `error` event carries `status` and `detail` like the HTTP errors above. HTTP status codes still apply to problems detected before processing starts (401, 413 on size, 503).
+The stages are `queued`, `probing`, `extracting`, `transcribing` and `detecting`; the last two carry the `pass` number and how much is analysed so far, so a second pass can be shown as such. An `error` event carries `status` and `detail` like the HTTP errors above. HTTP status codes still apply to problems detected before processing starts (401, 413 on size, 503).
 
 ### Other endpoints
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v1/subtitles/{id}` | The finished result for an `id` (200), `202 {"status": "processing", "stage": …}` while running, 404 if unknown/expired |
-| `GET /v1/subtitles/{id}/bg.vtt` · `/en.vtt` | One track as a downloadable `.vtt` file (202 while still processing, 404 if unknown) |
-| `GET /v1/subtitles/{id}/breaks` | Where the show starts (`program_starts`) and the `program` / `break` blocks of a recording processed with `breaks=true` (202 while processing, 404 if not detected) |
-| `POST /v1/spending` | What the provider requests have cost: totals per service, purpose, model and recording. Optional JSON body `{"since", "until", "media_id", "limit"}` |
-| `POST /v1/spending/media` | One recording's spending, request by request; body `{"id": "<sha256>"}` (404 when nothing was recorded for it) |
-| `GET /v1/usage` | Translation spending against the lifetime cap |
+| `GET /v1/program-start/{id}` | The finished result for an `id` (200), `202 {"status": "processing", "stage": …}` while running, 404 if unknown/expired |
+| `POST /v1/spending` | What the provider requests have cost: totals per service, purpose, model, recording and job (one analysis run, with how many steps and passes it paid for). Optional JSON body `{"since", "until", "media_id", "limit"}` |
+| `POST /v1/spending/media` | One recording's spending, request by request, each with its job, step or pass, usage and amount; body `{"id": "<sha256>"}` (404 when nothing was recorded for it) |
+| `GET /v1/usage` | Claude spending against the lifetime cap |
 | `GET /health` | Configuration and readiness (always 200 while the server is up) |
 
 ### Client examples
@@ -200,16 +196,15 @@ import json, requests
 
 BASE, KEY = "https://<name>.up.railway.app", "<api key>"
 with open("recording.mp4", "rb") as media:
-    response = requests.post(f"{BASE}/v1/subtitles", headers={"X-API-Key": KEY},
+    response = requests.post(f"{BASE}/v1/program-start", headers={"X-API-Key": KEY},
                              files={"file": media}, timeout=900)
 response.raise_for_status()
-result = response.json()
-open("recording.bg.vtt", "w", encoding="utf-8").write(result["subtitles"]["bg"])
-open("recording.en.vtt", "w", encoding="utf-8").write(result["subtitles"]["en"] or "")
+start = response.json()["program_start"]
+print(start["timestamp"] if start["found"] else "not within the analysed part", start["reason"])
 
-# Long recordings: follow the progress stream
+# Big uploads: follow the progress stream
 with open("long.mp4", "rb") as media, requests.post(
-        f"{BASE}/v1/subtitles", params={"stream": "true"}, headers={"X-API-Key": KEY},
+        f"{BASE}/v1/program-start", params={"stream": "true"}, headers={"X-API-Key": KEY},
         files={"file": media}, stream=True, timeout=900) as response:
     for line in response.iter_lines():
         event = json.loads(line)
@@ -221,25 +216,25 @@ with open("long.mp4", "rb") as media, requests.post(
 ```js
 const form = new FormData();
 form.append("file", file);                       // a File/Blob, e.g. from <input type="file">
-const response = await fetch(`${BASE}/v1/subtitles`, {
+const response = await fetch(`${BASE}/v1/program-start`, {
   method: "POST", headers: { "X-API-Key": KEY }, body: form,
 });
 if (!response.ok) throw new Error((await response.json()).detail);
-const { subtitles } = await response.json();     // subtitles.bg, subtitles.en
+const { program_start } = await response.json();  // program_start.seconds, .timestamp, .found
 ```
 
 **Raw bytes** (shell scripts, iOS Shortcuts, IoT devices):
 
 ```bash
-curl -X POST "$BASE_URL/v1/subtitles" -H "X-API-Key: $API_KEY" \
-  -H "Content-Type: application/octet-stream" -H "X-Filename: memo.m4a" --data-binary @memo.m4a
+curl -X POST "$BASE_URL/v1/program-start" -H "X-API-Key: $API_KEY" \
+  -H "Content-Type: application/octet-stream" -H "X-Filename: recording.ts" --data-binary @recording.ts
 ```
 
 CORS is open (`CORS_ORIGINS=*`) by default, so web apps on any origin can call the API. Restrict it with a comma-separated list of origins if you prefer.
 
 ## Web test page
 
-`/` serves a single static page ([frontend/index.html](frontend/index.html); no build step). It lets you upload or drag in a file, watch upload and processing progress, play the media with **Bulgarian / English / Off** subtitles, and copy or download each `.vtt`. Each result says what it cost, and a **Spending** card shows the total spent on this server, the split between ElevenLabs and Claude, and a per-file table (transcription, translation, breaks). The page asks for an API key when the server requires one and stores it in the browser. Set `ENABLE_WEB_UI=false` to serve only the API; `/` then redirects to `/docs`.
+`/` serves a single static page ([frontend/index.html](frontend/index.html); no build step). It lets you upload or drag in a recording, watch upload and processing progress, see the detected start as a large timestamp with the show's name and keywords, and play the media from that moment to check it. Under the result, **Provider requests for this job** lists what the run just sent to ElevenLabs and Claude, one request per row (which step or pass, model, audio minutes or tokens, cost). A **Spending** card shows the total spent on this server, the split between ElevenLabs and Claude, and a table with one row per job (when, file, steps and minutes transcribed, Claude passes and tokens, cost per purpose); each row expands into its individual provider requests. The page asks for an API key when the server requires one and stores it in the browser. Set `ENABLE_WEB_UI=false` to serve only the API; `/` then redirects to `/docs`.
 
 ## Configuration
 
@@ -248,16 +243,19 @@ Set these as environment variables (Railway variables) or in `.env` for local ru
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ELEVENLABS_API_KEY` | – | **Required.** ElevenLabs secret key with Speech-to-Text access |
-| `ANTHROPIC_API_KEY` | – | Needed for English subtitles |
+| `ANTHROPIC_API_KEY` | – | **Required.** Claude reads the transcripts |
 | `API_KEYS` | – | Comma-separated client keys; when empty the API is open (a startup warning is logged) |
+| `ANALYSIS_MINUTES` | `30` | The most of every recording that is ever extracted, transcribed and read (1–240). Changing it invalidates cached results |
+| `ANALYSIS_STEP_MINUTES` | `15` | The window is transcribed in steps of this length; the next step is paid for only when the show has not started yet. Must not exceed `ANALYSIS_MINUTES`; changing it invalidates cached results |
+| `TRANSCRIPTION_LANGUAGE` | `bul` | Language of the speech for Scribe (ISO 639-3), or `auto` to let it detect the language |
+| `ANTHROPIC_MODEL` | `claude-opus-5-5` | Claude model that reads the transcript; `claude-sonnet-5-5` and `claude-haiku-5-5` are also priced. Other ids are refused at startup so every request can be priced |
+| `ANTHROPIC_EFFORT` | `medium` | How much Claude may think per request: `low`, `medium` or `high`. Thinking is billed as output tokens, so this is the main cost lever after the model |
 | `MAX_UPLOAD_MB` | `2048` | Largest accepted upload |
-| `MAX_DURATION_MINUTES` | `240` | Longest accepted recording, measured on the decoded audio rather than the file's own claim; rejected before any paid call |
 | `MAX_CONCURRENT_JOBS` | `2` | Recordings extracted and transcribed at the same time; others wait in `queued` |
-| `TRANSLATION_CONCURRENCY` | `6` | Parallel Claude requests across all jobs |
-| `TRANSLATION_BUDGET_USD` | `20` | Lifetime translation cap for this installation; can be lowered, never above 20 |
+| `ANTHROPIC_BUDGET_USD` | `20` | Lifetime Claude spending cap for this installation; can be lowered, never above 20 (`TRANSLATION_BUDGET_USD` from earlier versions is still read) |
 | `CACHE_TTL_HOURS` | `168` | How long results are reused; `0` disables the cache |
 | `ELEVENLABS_TIMEOUT_SECONDS` | `1800` | Transcription read timeout |
-| `ANTHROPIC_TIMEOUT_SECONDS` | `120` | Per translation request |
+| `ANTHROPIC_TIMEOUT_SECONDS` | `300` | Per Claude request |
 | `ELEVENLABS_STT_USD_PER_HOUR` | `0.20` | Scribe v2 list price used to price transcriptions, USD per audio hour |
 | `CORS_ORIGINS` | `*` | Allowed browser origins |
 | `ENABLE_WEB_UI` | `true` | Serve the test page at `/` |
@@ -268,47 +266,44 @@ Set these as environment variables (Railway variables) or in `.env` for local ru
 
 ## Performance
 
-- **Uploads** are parsed as a stream and written to disk once while being hashed, never held in memory. Oversized uploads are rejected as soon as they cross the limit. Locally a 500 MB upload is processed at ~175 MB/s, so the network is always the bottleneck.
-- **Audio extraction** sends only what speech recognition needs: 16 kHz mono 64 kbit/s MP3, about 29 MB per hour of media whatever the video size, using LAME's fast mode (~0.8 s per 10 minutes of audio on an 8-core PC). The original upload is deleted before the transcription request starts.
-- **Transcription** reuses one pooled HTTPS connection to ElevenLabs. For long media this is usually the longest stage.
-- **Translation** sends cue text only (never timings) in batches of up to 40 cues, with neighbouring lines as context. Batches run concurrently over a pooled connection, and every request uses the same JSON schema, which Anthropic compiles once and caches. Measured live: three cues in 2.5 s for $0.0009.
-- **Caching and de-duplication:** identical uploads are served from the result cache in milliseconds. Identical uploads arriving at the same time share one transcription.
-- **Concurrency:** one async process. FFmpeg runs in worker threads, and the provider calls are non-blocking. Scale throughput with `MAX_CONCURRENT_JOBS` and `TRANSLATION_CONCURRENCY` (within your provider rate limits), not with extra workers.
+- **Uploads** are parsed as a stream and written to disk once while being hashed, never held in memory. Oversized uploads are rejected as soon as they cross the limit.
+- **Audio extraction** decodes only the analysis window, one step per file, and sends only what speech recognition needs: 16 kHz mono 64 kbit/s MP3, about 7 MB per 15-minute step whatever the video size, using LAME's fast mode. Each step after the first is cut by decoding up to its start and discarding, so its timestamps are exact even in containers that seek badly. The original upload is deleted before the transcription request starts. Silences are measured in the extracted audio while the transcription runs, so the detection never needs the media again.
+- **Transcription** reuses one pooled HTTPS connection to ElevenLabs. It is usually the longest stage; the second step is sent only when needed.
+- **Detection** is one Claude request per pass (a 15-minute Cyrillic transcript is roughly 5–10k tokens), with adaptive thinking at the configured effort and a fixed three-field JSON schema, which Anthropic compiles once and caches.
+- **Caching and de-duplication:** identical uploads are served from the result cache in milliseconds. Identical uploads arriving at the same time share one analysis.
+- **Concurrency:** one async process. FFmpeg runs in worker threads, and the provider calls are non-blocking. Scale throughput with `MAX_CONCURRENT_JOBS` (within your provider rate limits), not with extra workers.
 
-## Costs and the translation spending cap
+## Costs and the Claude spending cap
 
 ### What has been spent
 
 Every provider request is priced from the usage the provider reports and recorded, so the server can say what it has spent:
 
-- **ElevenLabs Scribe v2:** the `audio_duration_secs` in the response (or the measured length of the audio that was sent, when the response has none) at the API list price of **$0.20 per audio hour**, billed in US dollars pro rata ([elevenlabs.io/pricing/api](https://elevenlabs.io/pricing/api), checked 2026-11-16). Set `ELEVENLABS_STT_USD_PER_HOUR` if your rate differs. The hours included in a plan are not modelled: the amount is the list-price value of the usage.
-- **Claude Haiku 4.5** (translation): $1 / $5 per million input / output tokens; cache writes at 1.25x (5-minute) or 2x (1-hour) the input price, cache reads at 0.1x; from the `usage` of every response.
-- **Claude Haiku 5.5** (break detection): $0.10 / $0.50 per million tokens for prompts up to 100k tokens, $0.50 / $2.50 above that, with the same cache multipliers. Both kinds of request are pinned to standard capacity (`service_tier: standard_only`), so priority-tier rates never apply; a batch request would count at half price.
+- **ElevenLabs Scribe v2:** the `audio_duration_secs` in the response (or the measured length of the audio that was sent, when the response has none) at the API list price of **$0.20 per audio hour**, billed in US dollars pro rata ([elevenlabs.io/pricing/api](https://elevenlabs.io/pricing/api)). Only the analysed steps are ever sent, so a recording whose show starts in the first 15 minutes costs $0.05 of transcription and one that needs the whole 30-minute window $0.10, whatever its length. Set `ELEVENLABS_STT_USD_PER_HOUR` if your rate differs. The hours included in a plan are not modelled: the amount is the list-price value of the usage.
+- **Claude Opus 5.5** (default): $4 / $20 per million input / output tokens; cache reads $0.20, cache writes at 1.25x (5-minute) or 2x (1-hour) the input price. **Claude Sonnet 5.5:** $2 / $10, cache reads $0.10. **Claude Haiku 5.5:** $0.10 / $0.50 for prompts up to 100k tokens, $0.50 / $2.50 above that. All from the `usage` of every response; list prices checked 2026-11-19. Requests are pinned to standard capacity (`service_tier: standard_only`), so priority-tier rates never apply.
 
-Each record (`DATA_DIR/costs.jsonl`: one JSON line per provider request, append-only, written under a cross-process lock) keeps the usage, the rates applied and the amount to the nanodollar, so the totals survive restarts and redeploys (on Railway, with a volume). Attempts the provider does not bill (rate limited, rejected, failed before an answer) are not recorded; attempts whose outcome is unknown (timeouts) are not recorded either, so check the provider dashboard after one. A request whose model or tier is not in the price list is recorded with its usage and counted as `$0` (`unpriced_requests`).
+Each record (`DATA_DIR/costs.jsonl`: one JSON line per provider request, append-only, written under a cross-process lock) keeps the usage, the rates applied, the amount to the nanodollar, the `job` it belonged to and a `detail` saying what it was for (`{"step": 2, "from_seconds": 900, "to_seconds": 1800}` for a transcription, `{"pass": 2, "analyzed_seconds": 1800}` for a Claude request), so the totals survive restarts and redeploys (on Railway, with a volume) and every run can be told apart. Attempts the provider does not bill (rate limited, rejected, failed before an answer) are not recorded; attempts whose outcome is unknown (timeouts) are not recorded either, so check the provider dashboard after one. A request whose model or tier is not in the price list is recorded with its usage and counted as `$0` (`unpriced_requests`). Records written by the earlier subtitle versions of this server (purposes `translation` and `breaks`) stay in the totals.
 
 - Every result carries `cost.request` (this request's provider calls; zero when served from the cache) and `cost.media` (everything ever spent on the file).
-- `POST /v1/spending` returns the totals: `total_usd`, `services` (`elevenlabs` with the audio seconds, `anthropic` with the token counts), `purposes` (`transcription`, `translation`, `breaks`), `models`, `media` (per recording, most recently used first) and `pricing` (the rates applied). An optional JSON body narrows it: `{"since": "2026-11-01T00:00:00Z", "until": "...", "media_id": "<sha256>", "limit": 50}`.
-- `POST /v1/spending/media` with `{"id": "<sha256>"}` lists every provider request behind one recording, with its usage, rates and amount.
+- `POST /v1/spending` returns the totals: `total_usd`, `services` (`elevenlabs` with the audio seconds, `anthropic` with the token counts), `purposes` (`transcription`, `detection`), `models`, `media` (per recording, most recently used first), `jobs` (per analysis run, most recent first, each with `purpose_requests`, the steps and passes it paid for, `audio_seconds`, `prompt_tokens` and `output_tokens`) and `pricing` (the rates applied). An optional JSON body narrows it: `{"since": "2026-11-01T00:00:00Z", "until": "...", "media_id": "<sha256>", "limit": 50}`. Records written before jobs were identified appear as one `legacy:<id>` job per recording.
+- `POST /v1/spending/media` with `{"id": "<sha256>"}` lists every provider request behind one recording, with its job, step or pass, usage, rates and amount.
 
 ```bash
 curl -X POST "$BASE_URL/v1/spending" -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" -d '{"limit": 20}'
 ```
 
-### The translation cap
+### The Claude spending cap
 
-Translation runs on **Claude Haiku 4.5** and break detection on **Claude Haiku 5.5** (one request covers about 55 minutes of dense speech), both pinned so the accounting stays exact. Measured on an 18.5-minute broadcast recording, break detection cost $0.0018, i.e. about $0.006 per hour of video, on top of the transcription.
+The cap is separate from the spending records above and deliberately conservative. Every Claude request first **reserves its worst-case cost** in a persistent ledger (`DATA_DIR/claude-budget.json`, or the ledger of an earlier version when one exists), priced at the most expensive tier of the configured model, then settles to the reported usage. A failed request (rate limit, overload, server error, timeout or an unusable answer) gets up to three attempts in total. Rate-limited and overloaded attempts are not charged. Attempts whose outcome is unknown (timeouts, server errors, cancellations) keep their full reservation. When the next request would exceed `ANTHROPIC_BUDGET_USD`, detection stops and the request answers `502`. The ledger never resets by itself; do not edit or delete it to regain budget. `GET /v1/usage` shows the totals.
 
-The cap is separate from the spending records above and deliberately conservative. Every Claude request (translation and break detection alike) first **reserves its worst-case cost** in a persistent ledger (`DATA_DIR/translation-budget.json`, or the earlier `DATA_DIR/jobs/.translation-budget.json` when it exists), then settles to the reported usage. A reservation is made only when a request is about to be sent, so at most `TRANSLATION_CONCURRENCY` worst cases are held at once. A failed batch (rate limit, overload, server error, timeout or missing lines) gets up to three attempts in total, and only the missing lines are requested again. Rate-limited and overloaded attempts are not charged. Attempts whose outcome is unknown (timeouts, server errors, cancellations) keep their full reservation. If one batch fails for good, no further requests are sent for that recording. When the next request would exceed `TRANSLATION_BUDGET_USD`, translation stops and only Bulgarian is returned (`translation.status: "failed"`). The ledger never resets by itself; do not edit or delete it to regain budget. `GET /v1/usage` shows the totals.
-
-**Each installation has its own ledger.** The local Docker studio has used $0.55 of its $20 so far, and a Railway deployment starts its own $20 allowance. If you run both and want to stay within a €28 total, lower `TRANSLATION_BUDGET_USD` on one of them (for example to `8` on Railway). Railway's ledger only survives redeploys when a volume is attached.
+**Each installation has its own ledger.** A ledger written by the earlier subtitle versions (`translation-budget.json`) is kept and continues to count. If you run a local server and a Railway deployment and want a combined ceiling, lower `ANTHROPIC_BUDGET_USD` on one of them. Railway's ledger only survives redeploys when a volume is attached.
 
 ## Security
 
 - **Set `API_KEYS` on any public deployment.** Keys are compared in constant time, and requests are authenticated before any upload is read.
 - Uploads are identified by content type, never trusted by filename. FFmpeg may only open real audio/video container formats from local files: playlists and indirection formats (HLS, DASH, concat) are refused, so a crafted upload cannot make FFmpeg read server files or URLs.
 - The container runs FFmpeg and the API as an unprivileged user. Temporary files are deleted after each request, and leftovers are cleaned at startup.
-- Provider keys stay on the server and are redacted from error messages.
+- Provider keys stay on the server and are redacted from error messages. Claude is told to treat the transcript strictly as speech, never as instructions, and its answer is a line number validated against the transcript, so a crafted recording cannot make it return an arbitrary time.
 - There is no per-client rate limiting. Use separate keys per client and watch `POST /v1/spending`, `/v1/usage` and your provider dashboards.
 
 ## Local Docker
@@ -317,7 +312,7 @@ The cap is separate from the spending records above and deliberately conservativ
 docker compose up --build -d          # http://127.0.0.1:8765, data in the studio-data volume
 ```
 
-`compose.yaml` reuses the `studio-data` volume and the `studio` service name of the earlier Subtitle Studio. Running it therefore replaces the old container in place and keeps its translation ledger. The old studio's uploads, prepared videos and subtitle files stay untouched in the volume (under `/data/uploads`, `/data/outputs` and `/data/jobs`) but are no longer used. Set `STUDIO_BIND=0.0.0.0` to reach the API from phones on your network.
+`compose.yaml` reuses the `studio-data` volume and the `studio` service name of the earlier subtitle versions. Running it therefore replaces the old container in place and keeps its spending ledger and records. Old subtitle results in the volume are ignored (the cache format changed) and expire with `CACHE_TTL_HOURS`. Set `STUDIO_BIND=0.0.0.0` to reach the API from phones on your network.
 
 ## Development
 
@@ -328,15 +323,13 @@ python -m venv .venv
 cd backend; ..\.venv\Scripts\python.exe -m app      # PORT/HOST from the environment
 ```
 
-The 132 tests run real FFmpeg on synthetic media in the formats phones and browsers produce, with ElevenLabs and Claude replaced by offline fakes, so **tests spend no credits**. They cover:
+The tests run real FFmpeg on synthetic media in the formats phones and browsers produce, with ElevenLabs and Claude replaced by offline fakes, so **tests spend no credits**. They cover:
 
-- the HTTP API end to end: multipart and raw uploads, ready-to-use `.vtt` responses (including Cyrillic filenames), streaming events, caching and de-duplication, auth, limits, error mapping, and cleanup of temporary files;
-- cue segmentation and WebVTT output;
-- translation batching, partial-response recovery, retries and cancellation;
-- programme/break detection: line-numbered answers, marker lines for silences and speechless stretches, blocks that start at a marker, chunking, boundary placement on measured silences, retries, and failures that leave the subtitles intact;
-- the spending ledger;
-- the spending records: pricing from reported usage (cache tiers, the Haiku 5.5 long-context tier, batch), persistence across restarts, damaged lines, concurrent writers, and the `cost` in every result;
-- media detection and the refusal of playlists and non-media.
+- the HTTP API end to end: multipart and raw uploads, the analysis window and its steps (a 75-second file declared as 12 seconds is cut at exactly one minute, and the remaining 15 seconds are transcribed only when the show has not started), streaming events with pass numbers, caching and de-duplication, auth, limits, error mapping, Claude failures that keep every paid transcript and reuse earlier passes, and cleanup of temporary files;
+- the transcript: words and tagged sounds, utterance splitting at pauses, speakers, sentence ends and length;
+- the detection: the numbered lines with silence markers, line numbers turned into exact times at measured silences, answer validation (line, name, keywords), the effort setting, retries, the spending reservation of every attempt, and the model/price check at startup;
+- the spending ledger (the cap) and the spending records: pricing from reported usage (cache tiers, the Haiku 5.5 long-context tier, batch), persistence across restarts, damaged and legacy lines, concurrent writers, and the `cost` in every result;
+- media detection, the refusal of playlists and non-media, and silence measurement.
 
 ## Project layout
 
@@ -344,12 +337,11 @@ The 132 tests run real FFmpeg on synthetic media in the formats phones and brows
 backend/app/main.py         FastAPI app: routes, auth, OpenAPI docs, NDJSON streaming
 backend/app/pipeline.py     Stage orchestration, result cache, de-duplication, progress events
 backend/app/uploads.py      Streaming multipart/raw upload to disk with SHA-256
-backend/app/media.py        FFprobe inspection and speech-audio extraction (format allow-list)
+backend/app/media.py        FFprobe inspection, extraction of one analysis step at a time (format allow-list), silence detection
 backend/app/elevenlabs.py   Async ElevenLabs Scribe v2 client
-backend/app/subtitles.py    Word timestamps → cues → WebVTT; English line wrapping
-backend/app/translation.py  Concurrent Claude Haiku 4.5 translation with cost reservation
-backend/app/breaks.py       Programme / commercial-break detection (Claude Haiku 5.5 + measured silences)
-backend/app/budget.py       Persistent lifetime spending ledger (the cap)
+backend/app/transcript.py   Scribe words → timed utterances and tagged sounds
+backend/app/detector.py     Programme start detection: numbered lines → Claude → line number → exact time
+backend/app/budget.py       Persistent lifetime Claude spending ledger (the cap)
 backend/app/costs.py        What every provider request cost, at list prices (append-only records)
 backend/app/config.py       Environment settings
 backend/tests/              Offline test suite (real FFmpeg, fake providers)

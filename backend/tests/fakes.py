@@ -6,32 +6,37 @@ from types import SimpleNamespace
 import anthropic
 import httpx2
 
-from app.breaks import MODEL as BREAKS_MODEL
-from app.translation import MODEL
+from app import media
+from app.config import DEFAULT_MODEL
 
 BULGARIAN = "Здравейте на всички! Днес ще играем една много интересна игра. Хайде да започваме."
 
 
-def scribe(text: str = BULGARIAN, step: float = 0.2) -> dict:
-    return {"language_code": "bul", "words": [
-        {"type": "word", "text": word, "start": round(i * step, 3), "end": round(i * step + 0.15, 3),
+def scribe(text: str = BULGARIAN, step: float = 0.2, offset: float = 0.0, language: str = "bul") -> dict:
+    """A Scribe response: one word every ``step`` seconds from ``offset``."""
+    return {"language_code": language, "words": [
+        {"type": "word", "text": word, "start": round(offset + i * step, 3), "end": round(offset + i * step + 0.15, 3),
          "speaker_id": "speaker_0"} for i, word in enumerate(text.split())]}
 
 
 class FakeTranscriber:
     def __init__(self, result=None, error=None):
         self.result, self.error, self.calls = result if result is not None else scribe(), error, []
+        self.durations = []   # length of every audio file sent, as measured by FFprobe
 
     async def __call__(self, audio_path):
         self.calls.append(audio_path)
         assert audio_path.stat().st_size > 0
+        self.durations.append(media.probe(audio_path).duration)
         if self.error:
             raise self.error
         return self.result
 
 
-def claude_json(payload, *, model, stop_reason="end_turn", input_tokens=500, output_tokens=100, thinking=False):
-    content = [SimpleNamespace(type="thinking", thinking="…")] if thinking else []
+def claude_json(payload, *, model=DEFAULT_MODEL, stop_reason="end_turn", input_tokens=500, output_tokens=100,
+                thinking=True):
+    """A Messages response whose text block is ``payload`` as JSON (after an empty thinking block)."""
+    content = [SimpleNamespace(type="thinking", thinking="")] if thinking else []
     content.append(SimpleNamespace(type="text", text=json.dumps(payload, ensure_ascii=False)))
     return SimpleNamespace(
         model=model, stop_reason=stop_reason,
@@ -40,31 +45,9 @@ def claude_json(payload, *, model, stop_reason="end_turn", input_tokens=500, out
         content=content)
 
 
-def claude_response(items, *, model=MODEL, stop_reason="end_turn", input_tokens=500, output_tokens=100):
-    return claude_json({"translations": items}, model=model, stop_reason=stop_reason,
-                       input_tokens=input_tokens, output_tokens=output_tokens)
-
-
-def breaks_response(blocks, *, model=BREAKS_MODEL, **extra):
-    """What Claude Haiku 5.5 answers for a break-detection request (with a thinking block)."""
-    return claude_json({"blocks": blocks}, model=model, thinking=True, **extra)
-
-
-def cues_of(request: dict) -> list[dict]:
-    return json.loads(request["messages"][0]["content"])["cues"]
-
-
-def echo(request: dict):
-    return claude_response([{"id": c["id"], "text": f"EN {c['text']}"} for c in cues_of(request)])
-
-
-def with_breaks(blocks, translation=echo):
-    """A handler that answers translation requests normally and break detection with ``blocks``."""
-    def handler(request: dict):
-        if request["model"] == BREAKS_MODEL:
-            return breaks_response(blocks)
-        return translation(request)
-    return handler
+def answer(line=2, *, title="Шоу", keywords=("реалити", "игра"), **extra):
+    """What Claude answers: the show starts on ``line`` (None: not within the analysed part)."""
+    return claude_json({"program_first_line": line, "title": title, "keywords": list(keywords)}, **extra)
 
 
 def api_error(cls, status: int):
@@ -79,8 +62,9 @@ class FakeAnthropic:
     and cancellation behave as they do in production.
     """
 
-    def __init__(self, handler=echo, latency: float = 0.0):
-        self.handler, self.latency, self.calls = handler, latency, []
+    def __init__(self, handler=None, latency: float = 0.0):
+        self.handler = handler or (lambda request: answer(2))
+        self.latency, self.calls = latency, []
         self.messages = SimpleNamespace(create=self._create)
 
     async def _create(self, **request):
@@ -96,5 +80,5 @@ class FakeAnthropic:
         pass
 
 
-__all__ = ["BULGARIAN", "FakeAnthropic", "FakeTranscriber", "anthropic", "api_error", "claude_json",
-           "claude_response", "cues_of", "echo", "scribe", "breaks_response", "with_breaks"]
+__all__ = ["BULGARIAN", "DEFAULT_MODEL", "FakeAnthropic", "FakeTranscriber", "answer", "anthropic", "api_error",
+           "claude_json", "scribe"]

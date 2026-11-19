@@ -46,8 +46,11 @@ class Transcriber:
     async def __call__(self, audio_path: Path) -> dict:
         if not self.settings.transcription_configured:
             raise TranscriptionError("Transcription is not configured: set ELEVENLABS_API_KEY on the server.", 503)
-        fields = {"model_id": MODEL, "language_code": "bul", "timestamps_granularity": "word",
-                  "diarize": "true", "tag_audio_events": "false"}
+        # Tagged sounds ("(music)", "(applause)") are kept: title music often
+        # marks the very moment a programme begins.
+        fields = {"model_id": MODEL, "timestamps_granularity": "word", "diarize": "true", "tag_audio_events": "true"}
+        if self.settings.language_code:
+            fields["language_code"] = self.settings.language_code
         response = None
         for attempt in range(2):
             try:

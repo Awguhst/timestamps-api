@@ -1,4 +1,4 @@
-"""Bulgarian Subtitle API: one upload in, Bulgarian + English WebVTT out."""
+"""Programme Start API: upload a recording of a TV broadcast, get the time the programme begins."""
 from __future__ import annotations
 
 import asyncio
@@ -10,61 +10,52 @@ import secrets
 import shutil
 import time
 from typing import Literal
-from urllib.parse import quote
 import uuid
 
 from fastapi import FastAPI, HTTPException, Path, Query, Request, Security
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import __version__, media
 from .config import Settings
 from .costs import CostTracker
+from .detector import ProgramStartDetector
 from .elevenlabs import Transcriber
-from .pipeline import Job, PipelineError, SubtitleService, build_result
-from .breaks import MODEL as BREAKS_MODEL, BreakDetector
-from .translation import MODEL as TRANSLATION_MODEL, Translator
+from .pipeline import AnalysisService, Job, PipelineError, build_result
 from .uploads import Upload, receive_upload
 
-log = logging.getLogger("subtitles")
+log = logging.getLogger("program_start")
 HEARTBEAT_SECONDS = 15
 SHA256 = r"^[0-9a-f]{64}$"
 
 DESCRIPTION = """
-Upload an audio or video recording with Bulgarian speech and receive, **in one request**:
-
-* `subtitles.bg`: Bulgarian subtitles transcribed with ElevenLabs Scribe v2 (WebVTT)
-* `subtitles.en`: English subtitles translated by Claude, with exactly the same cue timings (WebVTT)
-
-```bash
-curl -X POST "$BASE_URL/v1/subtitles" -H "X-API-Key: $API_KEY" -F "file=@recording.mp4"
-```
-
-**Ready-to-use .vtt files.** Add `?format=vtt&language=bg` or `?format=vtt&language=en` and the
-response is that subtitle file itself. Send one request per language with the same file: the second
-is served from the cache at no extra provider cost.
+Upload a recording of a television broadcast and receive **the exact time the show starts**, its name
+and a few keywords: where the adverts, promos, news or the tail of the previous programme end and the
+show itself begins.
 
 ```bash
-curl -X POST "$BASE_URL/v1/subtitles?format=vtt&language=bg" -F "file=@recording.mp4" -o recording.bg.vtt
-curl -X POST "$BASE_URL/v1/subtitles?format=vtt&language=en" -F "file=@recording.mp4" -o recording.en.vtt
+curl -X POST "$BASE_URL/v1/program-start" -H "X-API-Key: $API_KEY" -F "file=@recording.mp4"
 ```
+
+**Only the first minutes are analysed, step by step.** The first `ANALYSIS_STEP_MINUTES` (15) of audio
+are extracted, transcribed with ElevenLabs Scribe v2 and read by Claude, which names the transcript
+line where the show begins. Only if the show has not started yet is the next step transcribed and the
+whole transcript read again, up to `ANALYSIS_MINUTES` (30). The server then places the boundary at the
+silence measured in the audio between the last words before and the first words of the show, so the
+timestamp is exact rather than rounded to a sentence. Nothing beyond the analysed part is ever
+decoded, uploaded or billed.
 
 **Any device, any format.** Send `multipart/form-data` with a `file` field, or the raw bytes as the
 request body. Containers and codecs are detected from the content (MP4, MOV, MKV, WebM, AVI, MP3,
 M4A, AAC, WAV, FLAC, OGG/Opus, AMR, 3GP, CAF, WMA ...), not from the filename.
 
-**Where the show starts and the commercial breaks are.** Add `?breaks=true` and the JSON result
-also carries `breaks`: the recording split into `program` and `break` blocks with start/end times
-(one extra Claude request on the transcript, about one cent per hour of video; no extra speech
-recognition). Also available afterwards as `GET /v1/subtitles/{id}/breaks`.
-
-**Long recordings.** Add `?stream=true` to receive progress events as NDJSON while processing; the
-connection stays active, which proxies with idle timeouts require. Identical uploads are cached
-by their SHA-256 (`id`), so retrying after a dropped connection costs nothing; a finished result
-can also be fetched with `GET /v1/subtitles/{id}`.
+**Long uploads.** Add `?stream=true` to receive progress events as NDJSON while processing; the
+connection stays active, which proxies with idle timeouts require. Identical uploads are cached by
+their SHA-256 (`id`), so retrying after a dropped connection costs nothing; a finished result can also
+be fetched with `GET /v1/program-start/{id}`.
 
 **What it costs.** Every result carries `cost`: what this request's provider calls cost at the
 published list prices (ElevenLabs per audio hour, Claude per token, from the usage the providers
@@ -79,11 +70,11 @@ behind one recording. The records persist in the data directory.
 ERRORS = {
     400: {"description": "Empty or malformed upload"},
     401: {"description": "Missing or invalid API key"},
-    413: {"description": "File larger than MAX_UPLOAD_MB or longer than MAX_DURATION_MINUTES"},
+    413: {"description": "File larger than MAX_UPLOAD_MB"},
     415: {"description": "Not a supported audio/video format"},
     422: {"description": "The file has no decodable audio track"},
-    502: {"description": "The transcription provider failed"},
-    503: {"description": "Transcription is not configured on the server"},
+    502: {"description": "ElevenLabs or Claude failed; the detail says which and why"},
+    503: {"description": "ELEVENLABS_API_KEY or ANTHROPIC_API_KEY is not configured on the server"},
     504: {"description": "The transcription provider timed out"},
 }
 
@@ -91,63 +82,49 @@ UPLOAD_BODY = {"requestBody": {"required": True, "content": {
     "multipart/form-data": {"schema": {
         "type": "object", "required": ["file"],
         "properties": {"file": {"type": "string", "format": "binary",
-                                "description": "Audio or video file with Bulgarian speech"}}}},
+                                "description": "Audio or video recording of a TV broadcast"}}}},
     "application/octet-stream": {"schema": {"type": "string", "format": "binary",
                                             "description": "Raw file bytes; optionally name it with an X-Filename header"}},
 }}}
 
-VTT_EXAMPLE = "WEBVTT\n\n1\n00:00:01.200 --> 00:00:03.400\nЗдравейте на всички!\n"
-
-NDJSON_EXAMPLE = "\n".join(json.dumps(line) for line in (
-    {"event": "accepted", "id": "9f2c…", "filename": "clip.mp4", "size_bytes": 48211033},
+NDJSON_EXAMPLE = "\n".join(json.dumps(line, ensure_ascii=False) for line in (
+    {"event": "accepted", "id": "9f2c…", "filename": "recording.mp4", "size_bytes": 1482110330},
     {"event": "progress", "stage": "extracting", "elapsed_seconds": 0.4},
-    {"event": "progress", "stage": "transcribing", "duration_seconds": 312.4, "elapsed_seconds": 1.6},
-    {"event": "progress", "stage": "translating", "completed": 3, "total": 5, "elapsed_seconds": 21.0},
-    {"event": "progress", "stage": "detecting_breaks", "elapsed_seconds": 29.5},
-    {"event": "result", "result": {"id": "9f2c…", "subtitles": {"bg": "WEBVTT…", "en": "WEBVTT…"},
-                                   "breaks": {"status": "complete", "program_starts": 71.4,
-                                              "blocks": [{"start": 0.0, "end": 71.4, "kind": "break", "label": "Adverts: Lidl"},
-                                                         {"start": 71.4, "end": 312.4, "kind": "program", "label": "Игри на волята"}]}}},
+    {"event": "progress", "stage": "transcribing", "pass": 1, "from_seconds": 0, "to_seconds": 900.0,
+     "analyzed_seconds": 900.0, "elapsed_seconds": 3.1},
+    {"event": "progress", "stage": "detecting", "pass": 1, "analyzed_seconds": 900.0, "elapsed_seconds": 41.0},
+    {"event": "result", "result": {"id": "9f2c…", "analyzed_seconds": 900.0, "passes": 1,
+                                   "program_start": {"found": True, "seconds": 77.27, "timestamp": "00:01:17.270",
+                                                     "title": "Игри на волята",
+                                                     "keywords": ["реалити", "оцеляване", "Арена", "Павел Николов"]}}},
 ))
 
 
 # ----- response models ---------------------------------------------------------
-class Tracks(BaseModel):
-    bg: str = Field(description="Bulgarian subtitles transcribed from the speech (WebVTT).",
-                    examples=["WEBVTT\n\n1\n00:00:01.200 --> 00:00:03.400\nЗдравейте, как сте?\n"])
-    en: str | None = Field(description="English subtitles with exactly the same cue timings (WebVTT); "
-                                       "null when translation was not requested or failed.",
-                           examples=["WEBVTT\n\n1\n00:00:01.200 --> 00:00:03.400\nHi, how are you?\n"])
+class ProgramStart(BaseModel):
+    found: bool = Field(description="False when the show does not begin within the analysed part.")
+    seconds: float | None = Field(description="When the show starts, in seconds from the start of the recording: "
+                                              "the middle of the longest silence measured between the last words "
+                                              "before it and its first line (0 when the recording opens with it).",
+                                  examples=[77.27])
+    timestamp: str | None = Field(description="The same moment as `HH:MM:SS.mmm`.", examples=["00:01:17.270"])
+    title: str = Field(description="The show's name when it is said in the first minutes; otherwise empty.",
+                       examples=["Игри на волята"])
+    keywords: list[str] = Field(description="Three to eight short keywords describing the show: format, topic, "
+                                            "hosts or participants.", examples=[["реалити", "оцеляване", "Арена"]])
 
 
-class Translation(BaseModel):
-    status: Literal["complete", "skipped", "failed"]
+class Detection(BaseModel):
+    status: Literal["complete", "skipped"] = Field(
+        description="`complete`: Claude read the transcript. `skipped`: no speech in the analysed part, nothing to read.")
     model: str | None = None
-    error: str | None = Field(None, description="Why English is missing when status is `failed`.")
 
 
-class Block(BaseModel):
-    start: float = Field(description="Seconds from the start of the recording.")
-    end: float
-    kind: Literal["program", "break"] = Field(description="`program`: the show itself. `break`: adverts and "
-                                                          "the channel's own promos/trailers.")
-    label: str = Field(description="The programme's name or the advertisers, when they can be told from the speech.")
-    transition: list[float] | None = Field(
-        description="[end of the last speech before, start of the first speech after]: the window inside "
-                    "which the item changes. `start` is the middle of the longest silence in it. Null for "
-                    "the first block, which begins at 0.")
-
-
-class Breaks(BaseModel):
-    status: Literal["complete", "skipped", "failed"] = Field(
-        description="`complete`: `blocks` is filled. `skipped`: not requested, or no speech. `failed`: see `error`.")
-    model: str | None = None
-    error: str | None = Field(None, description="Why `blocks` is missing when status is `failed`.")
-    program_starts: float | None = Field(None, description="Where the show starts: the start of the first "
-                                                           "`program` block, in seconds.")
-    blocks: list[Block] | None = Field(None, description="Programme and commercial-break blocks covering the "
-                                                         "whole recording, in order; null unless `breaks=true` "
-                                                         "was given and detection completed.")
+class TranscriptInfo(BaseModel):
+    language: str | None = Field(description="The language Scribe transcribed.")
+    utterances: int
+    sounds: int = Field(description="Tagged sounds such as music or applause.")
+    speech_seconds: float
 
 
 class CostTotals(BaseModel):
@@ -160,37 +137,38 @@ class Cost(BaseModel):
     currency: Literal["USD"] = "USD"
     request: CostTotals = Field(description="The provider requests this HTTP request caused; all zero when "
                                             "everything came from the cache.")
-    media: CostTotals = Field(description="Everything ever spent on this file: transcription, translation, "
-                                          "break detection, retries included.")
+    media: CostTotals = Field(description="Everything ever spent on this file, retries included.")
 
 
-class SubtitleResult(BaseModel):
-    id: str = Field(description="SHA-256 of the uploaded bytes; use with `GET /v1/subtitles/{id}`.")
+class AnalysisResult(BaseModel):
+    id: str = Field(description="SHA-256 of the uploaded bytes; use with `GET /v1/program-start/{id}`.")
+    job: str | None = Field(description="Names the provider requests this request caused in the spending records "
+                                        "(`POST /v1/spending/media`, `jobs` in `POST /v1/spending`); null when "
+                                        "everything came from the cache and nothing was spent.")
     filename: str
     media_type: Literal["audio", "video"]
-    duration_seconds: float | None
-    cue_count: int
-    subtitles: Tracks
-    translation: Translation
-    breaks: Breaks = Field(description="Where the show and the commercial breaks are (`?breaks=true`).")
-    cached: bool = Field(description="True when the transcription came from an identical earlier upload "
+    duration_seconds: float | None = Field(description="The recording's length as its container declares it "
+                                                       "(at least the analysed length).")
+    analyzed_seconds: float = Field(description="How much of the recording was transcribed and read: one step "
+                                                "when the show starts in it, more only when needed.")
+    analysis_limit_seconds: int = Field(description="The most that is ever analysed (`ANALYSIS_MINUTES`).")
+    analysis_step_seconds: int = Field(description="The length of one transcription step (`ANALYSIS_STEP_MINUTES`).")
+    passes: int = Field(description="How many steps were transcribed and read.")
+    program_start: ProgramStart
+    detection: Detection
+    transcript: TranscriptInfo
+    cached: bool = Field(description="True when the whole result came from an identical earlier upload "
                                      "(no provider cost).")
     cost: Cost = Field(description="What the provider requests cost, for this request and for this file.")
     timings_ms: dict[str, int] = Field(description="Server-side duration of each stage in milliseconds.")
-
-
-class BreaksResult(Breaks):
-    id: str
-    filename: str
-    duration_seconds: float | None
 
 
 class Processing(BaseModel):
     model_config = ConfigDict(extra="allow")
     id: str
     status: Literal["processing"]
-    stage: str = Field(description="queued, probing, extracting, transcribing, segmenting, translating "
-                                   "or detecting_breaks")
+    stage: str = Field(description="queued, probing, extracting, transcribing or detecting; the last two carry "
+                                   "`pass` and `analyzed_seconds`")
     elapsed_seconds: float
 
 
@@ -198,11 +176,13 @@ class Health(BaseModel):
     status: Literal["ok", "degraded"]
     version: str
     transcription_configured: bool
-    translation_configured: bool
+    anthropic_configured: bool
     ffmpeg_available: bool
     auth_required: bool
-    translation_model: str
-    break_detection_model: str
+    model: str = Field(description="The Claude model that reads the transcripts.")
+    effort: str = Field(description="How much Claude may think per request (`ANTHROPIC_EFFORT`).")
+    analysis_minutes: int
+    analysis_step_minutes: int
     limits: dict[str, int]
 
 
@@ -212,7 +192,6 @@ class Usage(BaseModel):
     reserved_usd: float
     remaining_usd: float
     currency: str
-    euro_budget: float
 
 
 class SpendingQuery(BaseModel):
@@ -230,18 +209,32 @@ class Bucket(BaseModel):
     requests: int
 
 
-class MediaSpending(BaseModel):
-    id: str = Field(description="The recording's `id` (SHA-256 of the file).")
+class SpendingEntry(BaseModel):
     filename: str | None
     duration_seconds: float | None
-    usd: float = Field(description="Everything spent on this recording.")
+    usd: float = Field(description="Everything spent in this group.")
     services: dict[str, float] = Field(description="Split by provider: `elevenlabs`, `anthropic`.")
-    purposes: dict[str, float] = Field(description="Split by purpose: `transcription`, `translation`, `breaks`.")
+    purposes: dict[str, float] = Field(description="Split by purpose: `transcription`, `detection`.")
+    purpose_requests: dict[str, int] = Field(description="Provider requests per purpose: how many transcription "
+                                                         "steps and Claude passes were paid for.")
     requests: int
     unpriced_requests: int = Field(description="Requests whose model or tier is not in the price list "
                                                "(recorded with their usage, counted as $0).")
+    audio_seconds: float = Field(description="Audio sent to ElevenLabs.")
+    prompt_tokens: int = Field(description="Tokens sent to Claude (including cached ones).")
+    output_tokens: int = Field(description="Tokens Claude produced, its thinking included.")
     first_at: str
     last_at: str
+
+
+class MediaSpending(SpendingEntry):
+    id: str = Field(description="The recording's `id` (SHA-256 of the file).")
+
+
+class JobSpending(SpendingEntry):
+    job: str = Field(description="One analysis run of a recording (the result's `job`). Records written before "
+                                 "runs were identified are grouped per recording as `legacy:<id>`.")
+    media_id: str
 
 
 class Spending(BaseModel):
@@ -253,11 +246,14 @@ class Spending(BaseModel):
                                                  "to the records (disk error); their cost is unknown.")
     unreadable_lines: int = Field(description="Damaged lines in the records file that were skipped.")
     media_count: int
+    job_count: int
     services: dict[str, Bucket] = Field(description="`elevenlabs` (with `audio_seconds`) and `anthropic` "
                                                     "(with the token counts).")
-    purposes: dict[str, Bucket] = Field(description="`transcription`, `translation`, `breaks`.")
+    purposes: dict[str, Bucket] = Field(description="`transcription`, `detection`.")
     models: dict[str, Bucket]
     media: list[MediaSpending] = Field(description="Per recording, most recently used first.")
+    jobs: list[JobSpending] = Field(description="Per analysis run, most recent first; the requests of one job "
+                                               "are listed by `POST /v1/spending/media`.")
     first_at: str | None
     last_at: str | None
     pricing: dict = Field(description="The rates applied: USD per audio hour and per million tokens.")
@@ -270,7 +266,8 @@ class MediaSpendingQuery(BaseModel):
 
 class MediaSpendingDetail(MediaSpending):
     records: list[dict] = Field(description="Every provider request for this recording, in order, with its "
-                                            "usage, the rates applied and `cost_usd`.")
+                                            "`job`, `detail` (the transcription `step` and its seconds, or the "
+                                            "Claude `pass`), usage, the rates applied and `cost_usd`.")
 
 
 def _auth_dependency(settings: Settings):
@@ -294,17 +291,15 @@ def _auth_dependency(settings: Settings):
     return require_api_key
 
 
-def create_app(settings: Settings | None = None, *, transcriber=None, translator=None,
-               detector=None, costs: CostTracker | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, transcriber=None, detector=None,
+               costs: CostTracker | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     transcriber = transcriber or Transcriber(settings)
-    translator = translator or Translator(settings, costs=costs)
+    detector = detector or ProgramStartDetector(settings, costs=costs)
     # One record of provider spending, shared by every stage.
-    costs = costs or translator.costs
-    translator.costs = costs
-    # Break detection shares the translator's Anthropic client and spending ledger.
-    detector = detector or BreakDetector(settings, client=translator.client, ledger=translator.ledger, costs=costs)
-    service = SubtitleService(settings, transcriber, translator, detector, costs)
+    costs = costs or detector.costs
+    detector.costs = costs
+    service = AnalysisService(settings, transcriber, detector, costs)
     auth = Security(_auth_dependency(settings))
 
     @asynccontextmanager
@@ -314,81 +309,56 @@ def create_app(settings: Settings | None = None, *, transcriber=None, translator
         service.cache.sweep()
         _log_startup_warnings(settings)
         yield
-        for client in (transcriber, translator):
+        for client in (transcriber, detector):
             if hasattr(client, "aclose"):
                 await client.aclose()
 
-    app = FastAPI(title="Bulgarian Subtitle API", version=__version__, description=DESCRIPTION,
+    app = FastAPI(title="Programme Start API", version=__version__, description=DESCRIPTION,
                   lifespan=lifespan, openapi_tags=[
-                      {"name": "Subtitles", "description": "Speech-to-text and translation"},
-                      {"name": "Service", "description": "Health, spending and the translation cap"}])
+                      {"name": "Analysis", "description": "Where the programme starts"},
+                      {"name": "Service", "description": "Health, spending and the Claude spending cap"}])
     app.state.settings, app.state.service = settings, service
     app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6,
                        exclude_content_types=("application/x-ndjson", "text/event-stream"))
     app.add_middleware(CORSMiddleware, allow_origins=list(settings.cors_origins),
                        allow_methods=["GET", "POST", "OPTIONS"],
-                       allow_headers=["Authorization", "X-API-Key", "Content-Type", "X-Filename"],
-                       expose_headers=["Content-Disposition", "X-Subtitle-Id", "X-Cue-Count"])
+                       allow_headers=["Authorization", "X-API-Key", "Content-Type", "X-Filename"])
 
     @app.exception_handler(Exception)
     async def unexpected_error(_request: Request, _exc: Exception):
         return JSONResponse({"detail": "Internal server error."}, status_code=500)
 
-    @app.post("/v1/subtitles", tags=["Subtitles"], dependencies=[auth], response_model=SubtitleResult,
-              summary="Create Bulgarian + English subtitles from audio or video",
+    @app.post("/v1/program-start", tags=["Analysis"], dependencies=[auth], response_model=AnalysisResult,
+              summary="Find when the programme starts in a recording",
               openapi_extra=UPLOAD_BODY,
-              responses={**ERRORS, 200: {"description": "JSON with both subtitle tracks; one ready-to-use "
-                                                        "`.vtt` file when `format=vtt`; or an NDJSON event "
+              responses={**ERRORS, 200: {"description": "JSON with the programme start, or an NDJSON event "
                                                         "stream when `stream=true`.",
-                                         "content": {"text/vtt": {"example": VTT_EXAMPLE},
-                                                     "application/x-ndjson": {"example": NDJSON_EXAMPLE}}}})
-    async def create_subtitles(
+                                         "content": {"application/x-ndjson": {"example": NDJSON_EXAMPLE}}}})
+    async def find_program_start(
         request: Request,
-        translate: bool = Query(True, description="Also return English subtitles (`false` = Bulgarian only)."),
         stream: bool = Query(False, description="Stream NDJSON progress events, ending with a `result` "
-                                                "or `error` event. Recommended for recordings over ~20 minutes."),
-        format: Literal["json", "vtt"] = Query("json", description="`vtt` returns one subtitle file "
-                                                                     "(choose it with `language`) instead of JSON."),
-        language: Literal["bg", "en"] | None = Query(None, description="Track to return when `format=vtt`."),
-        breaks: bool = Query(False, description="Also find where the show and the commercial breaks "
-                                                "start and end (`breaks` in the JSON result)."),
+                                                "or `error` event. Recommended for uploads over ~100 MB."),
     ):
-        """Transcribes the Bulgarian speech and translates every cue into English.
+        """Transcribes the first minutes of the recording, step by step, and asks Claude where the show begins.
 
-        **JSON (default):** both WebVTT tracks in one response. If only the translation fails, the
-        request still succeeds with the Bulgarian track, `subtitles.en = null` and the reason in
-        `translation.error`.
+        The result's `program_start` carries the moment in seconds and as `HH:MM:SS.mmm`, the show's
+        name and a few keywords. `found` is false when the show does not begin within the analysed
+        part (`analysis_limit_seconds`). `analyzed_seconds` and `passes` say how much was needed.
 
-        **`format=vtt&language=bg|en`:** the response *is* that `.vtt` file, ready to save. Make one
-        request per language with the same file; the second is answered from the cache (no extra
-        provider cost), and simultaneous requests share one transcription.
-
-        **`breaks=true`:** `breaks` in the JSON result also lists the `program` and `break` blocks of
-        the recording with their start and end times, and `program_starts` says where the show begins
-        (one extra Claude request on the transcript).
+        If Claude fails, the request answers 502; the paid transcription is kept, so uploading the
+        same file again only repeats the Claude request.
         """
-        if format == "vtt":
-            if language is None:
-                raise HTTPException(400, "Add language=bg or language=en to choose which .vtt file to return.")
-            if stream:
-                raise HTTPException(400, "stream=true returns NDJSON; it cannot be combined with format=vtt.")
-            if breaks:
-                raise HTTPException(400, "breaks=true needs the JSON response; it cannot be combined with format=vtt.")
-            if language == "en" and not translate:
-                raise HTTPException(400, "language=en needs the translation; remove translate=false.")
-            if language == "en" and not translator.available:
-                raise HTTPException(503, "English translation is not configured: set ANTHROPIC_API_KEY on the server.")
-        if breaks and not detector.available:
-            raise HTTPException(503, "Break detection is not configured: set ANTHROPIC_API_KEY on the server.")
         if not settings.transcription_configured:
             raise HTTPException(503, "Transcription is not configured: set ELEVENLABS_API_KEY on the server.")
+        if not detector.available:
+            raise HTTPException(503, "Show start detection is not configured: set ANTHROPIC_API_KEY on the server.")
         directory = settings.data_dir / "tmp" / uuid.uuid4().hex
         try:
             upload = await receive_upload(request, directory, settings.max_upload_bytes)
         except BaseException:
             shutil.rmtree(directory, ignore_errors=True)
             raise
-        job = service.submit(upload, translate, breaks)
+        job = service.submit(upload)
         if stream:
             return StreamingResponse(_events(job, upload), media_type="application/x-ndjson",
                                      headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -398,74 +368,29 @@ def create_app(settings: Settings | None = None, *, transcriber=None, translator
         except PipelineError as exc:
             raise HTTPException(exc.status, exc.detail) from None
         # A request that joined someone else's identical upload gets its own filename back.
-        result = {**result, "filename": upload.filename}
-        if format == "json":
-            return result
-        vtt = result["subtitles"][language]
-        if vtt is None:  # only English can be missing: its translation failed
-            raise HTTPException(502, f"The English track could not be created: {result['translation']['error']}")
-        return _vtt_file(vtt, result["filename"], language,
-                         {"X-Subtitle-Id": result["id"], "X-Cue-Count": str(result["cue_count"])})
+        return {**result, "filename": upload.filename}
 
-    @app.get("/v1/subtitles/{id}", tags=["Subtitles"], dependencies=[auth], response_model=SubtitleResult,
+    @app.get("/v1/program-start/{id}", tags=["Analysis"], dependencies=[auth], response_model=AnalysisResult,
              summary="Fetch a result by id",
              responses={202: {"model": Processing, "description": "Still processing"},
                         404: {"description": "Unknown or expired id"}})
-    async def get_subtitles(id: str = Path(pattern=SHA256, description="The `id` (SHA-256 of the file)")):
-        """Returns a finished result (kept for `CACHE_TTL_HOURS`), or 202 while it is processing.
-
-        `breaks.blocks` is filled when the breaks were requested for this file before, otherwise null."""
+    async def get_program_start(id: str = Path(pattern=SHA256, description="The `id` (SHA-256 of the file)")):
+        """Returns a finished result (kept for `CACHE_TTL_HOURS`), or 202 while it is processing."""
         entry, progress = service.status(id)
-        complete = entry and entry.get("en") and entry.get("breaks") is not None
-        if progress and not complete:
+        finished = entry is not None and entry.get("detection") is not None
+        if progress and not finished:
             return JSONResponse({"id": id, "status": "processing", **progress}, status_code=202)
-        if entry is None:
+        if not finished:
             raise HTTPException(404, "No result for this id. It may have expired; upload the file again.")
-        translation = ({"status": "complete", "model": entry.get("en_model"), "error": None} if entry.get("en")
-                       else {"status": "skipped", "model": None, "error": None})
-        found = entry.get("breaks") is not None
-        detection = ({"status": "complete", "model": entry.get("breaks_model"), "error": None} if found
-                     else {"status": "skipped", "model": None, "error": None})
         cost = await asyncio.to_thread(costs.cost_of, id)
-        return build_result(entry, True, translation, True, {}, breaks=found, detection=detection, cost=cost)
-
-    @app.get("/v1/subtitles/{id}/breaks", tags=["Subtitles"], dependencies=[auth], response_model=BreaksResult,
-             summary="Where the show and the commercial breaks are",
-             responses={202: {"model": Processing, "description": "Still processing"},
-                        404: {"description": "Not available"}})
-    async def get_breaks(id: str = Path(pattern=SHA256)):
-        """The `program` / `break` blocks of a recording processed with `breaks=true`, and where the show starts."""
-        entry, progress = service.status(id)
-        blocks = entry.get("breaks") if entry else None
-        if blocks is not None:
-            program = next((b["start"] for b in blocks if b["kind"] == "program"), None)
-            return {"id": id, "filename": entry.get("filename") or "upload",
-                    "duration_seconds": round(entry["duration"], 3) if entry.get("duration") else None,
-                    "status": "complete", "model": entry.get("breaks_model"), "error": None,
-                    "program_starts": program, "blocks": blocks}
-        if progress:
-            return JSONResponse({"id": id, "status": "processing", **progress}, status_code=202)
-        raise HTTPException(404, "No breaks for this id. Create them with POST /v1/subtitles?breaks=true.")
-
-    @app.get("/v1/subtitles/{id}/{language}.vtt", tags=["Subtitles"], dependencies=[auth],
-             summary="Download one track as a .vtt file",
-             responses={200: {"content": {"text/vtt": {}}}, 202: {"model": Processing, "description": "Still processing"},
-                        404: {"description": "Not available"}},
-             response_class=Response)
-    async def download_track(id: str = Path(pattern=SHA256), language: Literal["bg", "en"] = Path()):
-        entry, progress = service.status(id)
-        vtt = entry.get(language) if entry else None
-        if vtt:
-            return _vtt_file(vtt, entry.get("filename"), language, {"X-Subtitle-Id": id})
-        if progress:
-            return JSONResponse({"id": id, "status": "processing", **progress}, status_code=202)
-        raise HTTPException(404, "This track is not available. Create it with POST /v1/subtitles first.")
+        return build_result(entry, True, {}, cost=cost)
 
     @app.post("/v1/spending", tags=["Service"], dependencies=[auth], response_model=Spending,
               summary="What the provider requests have cost")
     async def spending(query: SpendingQuery | None = None):
         """Totals for this server at the published list prices: overall, per service (ElevenLabs,
-        Anthropic), per purpose (transcription, translation, breaks), per model and per recording.
+        Anthropic), per purpose (transcription, detection), per model, per recording and per job
+        (one analysis run, with how many transcription steps and Claude passes it paid for).
 
         Every ElevenLabs and Claude request is priced from the usage the provider reported (audio
         seconds; input, cached and output tokens) and stored in the data directory, so the totals
@@ -486,21 +411,22 @@ def create_app(settings: Settings | None = None, *, transcriber=None, translator
         return found
 
     @app.get("/v1/usage", tags=["Service"], dependencies=[auth], response_model=Usage,
-             summary="Translation spending against the lifetime cap")
+             summary="Claude spending against the lifetime cap")
     async def usage():
-        return await asyncio.to_thread(translator.budget_status)
+        return await asyncio.to_thread(detector.budget_status)
 
     @app.get("/health", tags=["Service"], response_model=Health, summary="Readiness and configuration")
     async def health():
         ffmpeg = media.available()
-        return {"status": "ok" if ffmpeg and settings.transcription_configured else "degraded",
+        ready = ffmpeg and settings.transcription_configured and settings.anthropic_configured
+        return {"status": "ok" if ready else "degraded",
                 "version": __version__,
                 "transcription_configured": settings.transcription_configured,
-                "translation_configured": settings.translation_configured,
+                "anthropic_configured": settings.anthropic_configured,
                 "ffmpeg_available": ffmpeg, "auth_required": settings.auth_required,
-                "translation_model": TRANSLATION_MODEL, "break_detection_model": BREAKS_MODEL,
+                "model": detector.model, "effort": detector.effort, "analysis_minutes": settings.analysis_minutes,
+                "analysis_step_minutes": service.step // 60,
                 "limits": {"max_upload_mb": settings.max_upload_mb,
-                           "max_duration_minutes": settings.max_duration_minutes,
                            "max_concurrent_jobs": settings.max_concurrent_jobs}}
 
     index = settings.frontend_dir / "index.html"
@@ -508,7 +434,9 @@ def create_app(settings: Settings | None = None, *, transcriber=None, translator
     @app.get("/", include_in_schema=False)
     async def home():
         if settings.web_ui and index.is_file():
-            return FileResponse(index, headers={"Cache-Control": "no-cache"})
+            # Never reused from a browser cache (not even the back/forward cache): the page is
+            # one small file and changes with every deploy.
+            return FileResponse(index, headers={"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})
         return RedirectResponse("/docs")
 
     return app
@@ -530,22 +458,6 @@ def _remove_stale_uploads(directory, max_age_hours: float = 3):
                 path.unlink()
         except OSError:
             pass
-
-
-def _vtt_file(vtt: str, filename: str | None, language: str, headers: dict[str, str]) -> Response:
-    """A downloadable ``<name>.<language>.vtt`` response.
-
-    The filename is sent ASCII-safe plus RFC 5987 UTF-8, so Cyrillic names
-    (e.g. ``запис.bg.vtt``) download correctly instead of breaking the header.
-    """
-    name = filename or "subtitles"
-    stem = name.rsplit(".", 1)[0] if "." in name.strip(".") else name
-    stem = "".join("_" if c in '\\/:*?"<>|' or not c.isprintable() else c for c in stem).strip(" .") or "subtitles"
-    target = f"{stem[:120]}.{language}.vtt"
-    fallback = "".join(c if c.isascii() and (c.isalnum() or c in "-_. ") else "_" for c in target)
-    disposition = f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(target, safe='')}"
-    return Response(vtt, media_type="text/vtt; charset=utf-8",
-                    headers={"Content-Disposition": disposition, **headers})
 
 
 async def _events(job: Job, upload: Upload):
@@ -582,11 +494,11 @@ def _log_startup_warnings(settings: Settings):
     if not settings.auth_required:
         log.warning("API_KEYS is not set: anyone who can reach this server can spend your provider credits.")
     if not settings.transcription_configured:
-        log.warning("ELEVENLABS_API_KEY is not set: /v1/subtitles will answer 503.")
-    if not settings.translation_configured:
-        log.warning("ANTHROPIC_API_KEY is not set: only Bulgarian subtitles will be produced.")
+        log.warning("ELEVENLABS_API_KEY is not set: /v1/program-start will answer 503.")
+    if not settings.anthropic_configured:
+        log.warning("ANTHROPIC_API_KEY is not set: /v1/program-start will answer 503.")
     if not media.available():
         log.warning("FFmpeg/FFprobe not found on PATH.")
     if os.getenv("RAILWAY_ENVIRONMENT") and not os.getenv("RAILWAY_VOLUME_MOUNT_PATH"):
-        log.warning("No Railway volume attached: the translation spending ledger, the spending records "
+        log.warning("No Railway volume attached: the Claude spending ledger, the spending records "
                     "and the result cache reset on every deploy. Attach a volume (mount path /data).")

@@ -63,9 +63,9 @@ class BudgetLedger:
                 raise ValueError
             self.cap = int(amount)
         except (ValueError, InvalidOperation, OverflowError):
-            raise BudgetError("The translation limit must be between $0.000001 and $20.") from None
+            raise BudgetError("The Claude spending limit must be between $0.000001 and $20.") from None
         if self.cap < 1:
-            raise BudgetError("The translation limit is too small.")
+            raise BudgetError("The Claude spending limit is too small.")
 
     def _locked(self):
         return exclusive_lock(self.path)
@@ -85,7 +85,7 @@ class BudgetLedger:
             data["cap"] = min(data["cap"], self.cap)
             return data
         except (OSError, ValueError, KeyError, TypeError, AssertionError):
-            raise BudgetError("Translation is stopped because its saved spending ledger cannot be read. Restore the ledger from a backup; do not reset it.") from None
+            raise BudgetError("Claude requests are stopped because the saved spending ledger cannot be read. Restore the ledger from a backup; do not reset it.") from None
 
     def _write(self, data):
         temporary = self.path.with_name(self.path.name + ".tmp")
@@ -97,13 +97,13 @@ class BudgetLedger:
 
     def reserve(self, amount: int, *, job_id: str, revision: int = 0) -> str:
         if type(amount) is not int or amount <= 0:
-            raise BudgetError("Invalid translation cost reservation.")
+            raise BudgetError("Invalid cost reservation.")
         with self._locked():
             data = self._read()
             self._write(data)
             used = sum(e["amount"] for e in data["requests"].values())
             if used + amount > data["cap"]:
-                raise BudgetError("The translation spending limit is reached (TRANSLATION_BUDGET_USD, at most $20): the next Claude request would exceed it, so it was not sent.")
+                raise BudgetError("The Claude spending limit is reached (ANTHROPIC_BUDGET_USD, at most $20): the next Claude request would exceed it, so it was not sent.")
             token = uuid.uuid4().hex
             data["requests"][token] = {"state": "reserved", "amount": amount,
                                        "job_id": job_id, "revision": revision}
@@ -115,18 +115,18 @@ class BudgetLedger:
             data = self._read()
             entry = data["requests"][token]
             if entry["state"] != "reserved":
-                raise BudgetError("This translation request has already been accounted for.")
+                raise BudgetError("This request has already been accounted for.")
             if amount is None:
                 entry["state"] = "uncertain"
             else:
                 if type(amount) is not int or amount < 0:
-                    raise BudgetError("Invalid translation usage.")
+                    raise BudgetError("Invalid usage.")
                 # If a provider ever exceeds the reserved token ceiling, stop
                 # all subsequent requests rather than silently undercounting.
                 if amount > entry["amount"]:
                     entry.update(state="uncertain", amount=data["cap"])
                     self._write(data)
-                    raise BudgetError("Claude reported usage above the reserved maximum. Translation is stopped; check the provider's usage report.")
+                    raise BudgetError("Claude reported usage above the reserved maximum. Claude requests are stopped; check the provider's usage report.")
                 entry.update(state="settled", amount=amount)
             self._write(data)
 
@@ -142,4 +142,4 @@ class BudgetLedger:
                     "charged_usd": charged / 1_000_000,
                     "reserved_usd": reserved / 1_000_000,
                     "remaining_usd": max(0, data["cap"] - charged - reserved) / 1_000_000,
-                    "currency": "USD", "euro_budget": 28.0}
+                    "currency": "USD"}

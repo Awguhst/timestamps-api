@@ -4,124 +4,169 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>Bulgarian Subtitle API · Test console</title>
+<meta name="theme-color" content="#140d14">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600&family=Manrope:wght@500;600;700&display=swap" rel="stylesheet">
+<title>Programme Start API · Test console</title>
 <style>
   :root {
-    --bg: #0c0d13; --panel: #12131c; --panel-2: #181a25; --line: #262837; --line-2: #343749;
-    --ink: #f0f1f7; --muted: #a1a3b8; --accent: #a78bfa; --accent-ink: #171025;
-    --ok: #65d1aa; --warn: #d4ab70; --err: #f19a9a;
-    --el: #20a899; --an: #8f71f0;   /* ElevenLabs, Claude: marks only, never text */
+    /* "Здрач" (dusk): deep plum, rose accent. Tokens taken from the MedAI Bulgaria dusk theme. */
+    --base: #140d14; --surface: #0b070c; --card: #1e1421; --glass: #1e1421b8; --glass-focus: #221725cc;
+    --fill: #ffc8e60d; --fill-hover: #ffc8e617; --line: #ffd6eb17; --line-2: #ffd6eb29;
+    --ink: #f2e6ec; --ink-2: #d7c8d1; --muted: #a2909c; --faint: #7b6b76; --ink-max: #fff6fb;
+    --brand-50: #221420; --brand-100: #2b1a28; --brand-200: #3f2639; --brand-300: #ff9db6; --brand-400: #ff7d9d;
+    --brand-500: #f26688; --brand-600: #de4f72;
+    --accent: var(--brand-500); --accent-hover: var(--brand-400); --accent-ink: #1a0a11;
+    --alt: #f6b26b;
+    --ok: #5fbd7c; --ok-bg: #152a1d; --ok-ink: #8fd9a8;
+    --warn: #fbbf24; --warn-bg: #30220f; --warn-ink: #fcc43a;
+    --err: #ff6262; --err-bg: #371518; --err-ink: #ff9f9f;
+    --glow-1: 255 125 157; --glow-2: 168 85 247; --glow-alt: 246 178 107; --primary-rgb: 255 230 240;
+    --el: var(--alt); --an: #a855f7;   /* ElevenLabs, Claude: marks only, never text */
+    --sans: "Golos Text", Inter, "Segoe UI", system-ui, sans-serif;
+    --display: Manrope, "Golos Text", "Segoe UI", system-ui, sans-serif;
     --mono: "Cascadia Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+    --radius: 1.25rem; --radius-sm: .625rem;
+    --ease: cubic-bezier(.16, 1, .3, 1);
   }
-  * { box-sizing: border-box; }
-  body { margin: 0; min-width: 320px; color: var(--ink); font: 15px/1.55 Inter, "Segoe UI", system-ui, sans-serif;
-         background: radial-gradient(ellipse 70% 420px at 62% 0, #44315b26, transparent), var(--bg); -webkit-font-smoothing: antialiased; }
-  a { color: var(--ink); }
+  * { box-sizing: border-box; scrollbar-color: #3b2a3a transparent; }
+  /* Always reserve the scrollbar gutter, so the centred content does not shift sideways
+     when the page becomes short enough to need no scrollbar; clip any stray horizontal overflow. */
+  html { background: var(--base); scrollbar-gutter: stable; overflow-x: clip; }
+  body { margin: 0; min-width: 320px; color: var(--ink); font: 15px/1.55 var(--sans); background: var(--base);
+         -webkit-font-smoothing: antialiased; }
+  body::before {   /* the aurora behind the page, kept inside the viewport */
+    content: ""; position: fixed; left: 0; right: 0; top: -10%; height: 70vh; z-index: -1; pointer-events: none;
+    background: radial-gradient(42rem 26rem at 20% 2%, rgb(var(--glow-1) / .3), transparent 70%),
+                radial-gradient(38rem 24rem at 80% 0%, rgb(var(--glow-2) / .26), transparent 70%),
+                radial-gradient(32rem 20rem at 50% -4%, rgb(var(--glow-alt) / .18), transparent 70%);
+    filter: blur(24px); animation: aurora 18s ease-in-out infinite alternate;
+  }
+  @keyframes aurora { to { transform: translate3d(2%, 2%, 0) scale(1.04); opacity: .85; } }
+  @media (prefers-reduced-motion: reduce) { body::before, .bar.busy span { animation: none; } }
+  ::selection { background: rgb(var(--glow-1) / .3); }
+  a { color: var(--brand-300); }
+  h1, h2, h3, .tile-value, .stamp-time { font-family: var(--display); }
   button, input { font: inherit; color: inherit; }
-  button { cursor: pointer; border: 1px solid var(--line-2); background: var(--panel-2); border-radius: 8px; padding: 7px 12px; }
-  button:hover:not(:disabled) { border-color: #4a4d63; }
+  button { cursor: pointer; border: 1px solid var(--line-2); background: var(--fill); border-radius: var(--radius-sm); padding: 7px 12px;
+           transition: border-color .25s var(--ease), background-color .25s var(--ease), box-shadow .35s var(--ease); }
+  button:hover:not(:disabled) { background: var(--fill-hover); border-color: rgb(var(--primary-rgb) / .22); }
   button:disabled { opacity: .45; cursor: not-allowed; }
-  :focus-visible { outline: 2px solid #bba6ff; outline-offset: 3px; }
+  :focus-visible { outline: 2px solid var(--brand-300); outline-offset: 3px; box-shadow: 0 0 0 3px rgb(var(--glow-1) / .14); }
   [hidden] { display: none !important; }
   .top { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
-         padding: 16px clamp(16px, 4vw, 40px); border-bottom: 1px solid #1f2130; background: #0e0f16cc; }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; }
-  .logo { font: 600 11px var(--mono); letter-spacing: .5px; padding: 4px 7px; border-radius: 6px; background: #2a2140; color: #cdbdfd; }
+         padding: 16px clamp(16px, 4vw, 40px); border-bottom: 1px solid var(--line); background: #0b070ccc;
+         -webkit-backdrop-filter: blur(18px) saturate(160%); backdrop-filter: blur(18px) saturate(160%); }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; font-family: var(--display); }
+  .logo { font: 600 11px var(--mono); letter-spacing: .5px; padding: 4px 7px; border-radius: 6px; background: var(--brand-200); color: var(--brand-300); }
   nav { display: flex; align-items: center; gap: 18px; font-size: 13px; }
   nav a { color: var(--muted); text-decoration: none; } nav a:hover { color: var(--ink); }
   .status { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); }
-  .status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
-  .status.ok::before { background: var(--ok); } .status.bad::before { background: var(--err); }
+  .status::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); box-shadow: 0 0 10px rgb(245 158 11 / .5); }
+  .status.ok::before { background: var(--ok); box-shadow: 0 0 10px rgb(95 189 124 / .55); }
+  .status.bad::before { background: var(--err); box-shadow: 0 0 10px rgb(255 98 98 / .55); }
   main { max-width: 1040px; margin: 0 auto; padding: clamp(18px, 4vw, 36px) clamp(14px, 4vw, 40px) 60px; display: grid; gap: 22px; }
-  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: clamp(18px, 3vw, 28px); }
-  h1 { font-size: clamp(22px, 3vw, 30px); letter-spacing: -.8px; margin: 0 0 6px; }
+  /* Grid items keep their content's natural width unless told otherwise; without this a wide
+     table would push the cards past the page edge instead of scrolling inside its own box. */
+  main > * { min-width: 0; }
+  .card { background: var(--glass); -webkit-backdrop-filter: blur(18px) saturate(160%); backdrop-filter: blur(18px) saturate(160%);
+          border: 1px solid var(--line); border-radius: var(--radius); padding: clamp(18px, 3vw, 28px);
+          box-shadow: inset 0 1px 0 rgb(var(--primary-rgb) / .08), inset 0 0 0 1px rgb(var(--primary-rgb) / .04), 0 1px 2px #0003; }
+  h1 { font-size: clamp(22px, 3vw, 30px); letter-spacing: -.8px; margin: 0 0 6px; color: var(--ink-max); }
   h2 { font-size: 18px; margin: 0; } h3 { font-size: 14px; margin: 0; }
   .lead, .muted { color: var(--muted); } .lead { margin: 0 0 22px; }
   .drop { position: relative; display: grid; place-items: center; gap: 4px; text-align: center; padding: 34px 16px; border: 1.5px dashed var(--line-2);
-          border-radius: 12px; background: #0f1018; cursor: pointer; transition: border-color .15s, background .15s; }
-  .drop:hover, .drop.over { border-color: var(--accent); background: #151325; }
+          border-radius: calc(var(--radius) - 6px); background: var(--fill); cursor: pointer;
+          transition: border-color .25s var(--ease), background-color .25s var(--ease), box-shadow .35s var(--ease); }
+  .drop:hover, .drop.over { border-color: var(--brand-400); background: var(--brand-50);
+                            box-shadow: 0 0 0 4px rgb(var(--glow-1) / .12), 0 20px 56px -18px rgb(var(--glow-1) / .55); }
   .drop input { position: absolute; width: 1px; height: 1px; opacity: 0; }
-  .drop:focus-within { outline: 2px solid #bba6ff; outline-offset: 3px; }
+  .drop:focus-within { outline: 2px solid var(--brand-300); outline-offset: 3px; }
   .drop-title { font-weight: 600; word-break: break-word; } .drop-hint { color: var(--muted); font-size: 13px; }
   .row { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 24px; margin: 16px 0; }
-  .check { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
-  .check input { accent-color: var(--accent); width: 16px; height: 16px; }
   .key { display: inline-flex; align-items: center; gap: 10px; color: var(--muted); font-size: 14px; }
-  .key input { width: min(320px, 60vw); padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line-2); background: #0f1018; }
-  .primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; padding: 10px 20px; }
-  .primary:hover:not(:disabled) { background: #b9a2fb; }
+  .key input { width: min(320px, 60vw); padding: 7px 10px; border-radius: var(--radius-sm); border: 1px solid var(--line-2); background: var(--surface); }
+  .key input:focus { border-color: var(--brand-400); outline: none; box-shadow: 0 0 0 3px rgb(var(--glow-1) / .14); }
+  .primary { background: linear-gradient(180deg, var(--brand-400), var(--brand-500)); color: var(--accent-ink); border-color: transparent; font-weight: 600; padding: 10px 20px;
+             box-shadow: inset 0 1px 0 #ffffff47, 0 1px 2px #0000004d, 0 4px 12px -4px rgb(var(--glow-1) / .5); }
+  .primary:hover:not(:disabled) { background: linear-gradient(180deg, var(--brand-300), var(--brand-400)); border-color: transparent;
+                                  box-shadow: inset 0 1px 0 #ffffff55, 0 1px 2px #0000004d, 0 8px 20px -6px rgb(var(--glow-1) / .6); }
   .progress { margin-top: 18px; }
-  .bar { height: 6px; border-radius: 99px; background: var(--panel-2); overflow: hidden; }
-  .bar span { display: block; height: 100%; width: 0; border-radius: inherit; background: var(--accent); transition: width .3s; }
-  .bar.busy span { background: linear-gradient(90deg, var(--accent), #d7c9ff, var(--accent)); background-size: 200% 100%; animation: shimmer 1.4s linear infinite; }
+  .bar { height: 6px; border-radius: 99px; background: var(--brand-100); overflow: hidden; }
+  .bar span { display: block; height: 100%; width: 0; border-radius: inherit; background: linear-gradient(90deg, var(--brand-500), var(--brand-300)); transition: width .3s; }
+  .bar.busy span { background: linear-gradient(90deg, var(--brand-500), #ffd0de, var(--brand-500)); background-size: 200% 100%; animation: shimmer 1.4s linear infinite; }
   @keyframes shimmer { to { background-position: -200% 0; } }
   .progress p { margin: 8px 0 0; font-size: 14px; }
-  .error { color: var(--err); margin: 16px 0 0; } .warn { color: var(--warn); margin: 0 0 14px; }
+  .error { color: var(--err-ink); margin: 16px 0 0; } .warn { color: var(--warn-ink); margin: 0 0 14px; }
   .result-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
   .result-head p { margin: 0; font-size: 13px; }
-  video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 10px; }
-  .seg { display: inline-flex; margin: 12px 0 20px; border: 1px solid var(--line-2); border-radius: 9px; overflow: hidden; }
-  .seg button { border: 0; border-radius: 0; background: transparent; padding: 7px 16px; color: var(--muted); }
-  .seg button + button { border-left: 1px solid var(--line-2); }
-  .seg button[aria-pressed="true"] { background: #2a2140; color: var(--ink); }
-  .tracks { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
-  .tracks article { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #0f1018; }
-  .tracks header { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
-  .tracks header div { display: flex; gap: 6px; } .tracks header button { font-size: 12px; padding: 5px 10px; }
-  .breaks { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #0f1018; margin: 0 0 16px; }
-  .breaks header { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
-  .breaks header button { font-size: 12px; padding: 5px 10px; }
-  .breaks table { width: 100%; border-collapse: collapse; font-size: 14px; }
-  .breaks th, .breaks td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  .breaks tr:last-child td { border-bottom: 0; } .breaks th { color: var(--muted); font-weight: 500; font-size: 12px; }
-  .breaks td:first-child, .breaks td:nth-child(2) { font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .breaks .kind { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; margin-right: 6px; }
-  .breaks .kind.program { background: #163a2a; color: #7fe3b0; } .breaks .kind.break { background: #3a2316; color: #f0b27a; }
-  .breaks td button { font-size: 12px; padding: 4px 9px; }
-  pre { margin: 0; padding: 14px; max-height: 360px; overflow: auto; font: 12.5px/1.55 var(--mono); white-space: pre-wrap; word-break: break-word; color: #d9dbe8; }
-  .code { border: 1px solid var(--line); border-radius: 10px; background: #0f1018; margin-top: 16px; max-height: none; }
+  .stamp { display: grid; gap: 6px; padding: 18px 20px; border: 1px solid var(--line-2); border-radius: calc(var(--radius) - 6px); background: var(--brand-50); margin: 0 0 16px;
+           box-shadow: 0 0 0 1px rgb(var(--primary-rgb) / .06), 0 0 44px 4px rgb(var(--glow-1) / .18), 0 0 90px 18px rgb(var(--glow-alt) / .08); }
+  .stamp-time { font: 600 clamp(30px, 6vw, 44px)/1.1 var(--mono); letter-spacing: -1px; font-variant-numeric: tabular-nums; color: var(--ink-max);
+                text-shadow: 0 0 24px rgb(var(--glow-1) / .35); }
+  .stamp-time.none { color: var(--warn-ink); font-size: clamp(22px, 4vw, 30px); text-shadow: none; }
+  .stamp-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; color: var(--muted); font-size: 14px; }
+  .show-title { color: var(--ink-max); font-family: var(--display); font-weight: 600; font-size: 16px; margin-right: 6px; }
+  .pill { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12.5px; background: var(--brand-200); color: var(--brand-300); }
+  video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: calc(var(--radius) - 6px); border: 1px solid var(--line); }
+  .player-tools { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 12px 0 20px; }
+  pre { margin: 0; padding: 14px; max-height: 360px; overflow: auto; font: 12.5px/1.55 var(--mono); white-space: pre-wrap; word-break: break-word; color: var(--ink-2); }
+  .code { border: 1px solid var(--line); border-radius: calc(var(--radius) - 6px); background: var(--surface); margin-top: 16px; max-height: none; }
   .head-tools { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
   .head-tools button { font-size: 12px; padding: 5px 10px; }
   .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin: 0 0 12px; }
-  .tile { display: grid; gap: 2px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: #0f1018; }
+  .tile { display: grid; gap: 2px; padding: 12px 14px; border: 1px solid var(--line); border-radius: calc(var(--radius) - 6px); background: var(--fill); }
   .tile-label { display: flex; align-items: center; gap: 7px; color: var(--muted); font-size: 13px; }
-  .tile-value { font-size: 24px; font-weight: 600; letter-spacing: -.4px; font-variant-numeric: tabular-nums; }
+  .tile-value { font-size: 24px; font-weight: 600; letter-spacing: -.4px; font-variant-numeric: tabular-nums; color: var(--ink-max); }
   .tile-note { color: var(--muted); font-size: 12.5px; }
   .dot { flex: none; width: 9px; height: 9px; border-radius: 50%; }
   .dot.el, .split .el { background: var(--el); } .dot.an, .split .an { background: var(--an); }
   .split { display: flex; gap: 2px; height: 8px; margin: 0 0 16px; border-radius: 99px; overflow: hidden; }
   .split span { flex: 0 1 0; min-width: 0; }
-  .spend { margin: 0 0 12px; overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: #0f1018; }
-  .spend table { width: 100%; min-width: 640px; border-collapse: collapse; font-size: 14px; }
-  .spend th, .spend td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
-  .spend th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .spend { margin: 0 0 12px; overflow-x: auto; border: 1px solid var(--line); border-radius: calc(var(--radius) - 6px); background: var(--surface); }
+  .spend table { width: 100%; min-width: 600px; border-collapse: collapse; font-size: 14px; }
+  .spend th, .spend td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .spend th { color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
   .spend tr:last-child td { border-bottom: 0; }
-  .spend .num { text-align: right; font-variant-numeric: tabular-nums; }
-  .spend td.file { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
+  .spend .num, .spend td.when { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .spend td.when { text-align: left; }
+  .spend td.file { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .spend td .toggle { font-size: 12px; padding: 4px 9px; }
+  .spend tr.details td { padding: 0 12px 12px; white-space: normal; }
+  .sub-title { margin: 4px 0 8px; color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
+  .nested { border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; background: var(--brand-50); }
+  .nested table { min-width: 0; }
+  .nested th, .nested td { font-size: 13px; padding: 6px 10px; white-space: normal; }
+  .requests { border: 1px solid var(--line); border-radius: calc(var(--radius) - 6px); overflow: hidden; background: var(--surface); margin: 0 0 16px; }
+  .requests header { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .requests table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  .requests th, .requests td { text-align: left; padding: 7px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  .requests tr:last-child td { border-bottom: 0; } .requests th { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .requests .num, .nested .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td.time { font-family: var(--mono); font-size: 12.5px; white-space: nowrap; }
 </style>
 </head>
 <body>
 <header class="top">
-  <div class="brand"><span class="logo">BG → EN</span>Bulgarian Subtitle API</div>
+  <div class="brand"><span class="logo">▶ START</span>Programme Start API</div>
   <nav><span id="status" class="status" role="status">Checking…</span><a href="/docs">API docs</a><a href="/redoc">Reference</a></nav>
 </header>
 
 <main>
   <section class="card" aria-labelledby="title">
-    <h1 id="title">Test the API</h1>
-    <p class="lead">Upload audio or video with Bulgarian speech. One request returns Bulgarian and English WebVTT subtitles.</p>
+    <h1 id="title">Find where the programme starts</h1>
+    <p class="lead">Upload a recording of a TV broadcast. The first <span id="step">15</span> minutes are transcribed with ElevenLabs and read by Claude, which finds the exact moment the show begins after the adverts, promos or news, and names it. If the show has not started yet, the next <span id="step-2">15</span> minutes are added, up to <span id="minutes">30</span>.</p>
     <form id="form">
       <label class="drop" id="drop">
-        <input id="file" type="file" accept="audio/*,video/*,.mkv,.mov,.m4a,.opus,.amr,.3gp,.caf">
-        <span class="drop-title" id="drop-title">Choose a file or drop it here</span>
-        <span class="drop-hint" id="drop-hint">Video or audio · up to <span id="max-mb">2048</span> MB</span>
+        <input id="file" type="file" accept="audio/*,video/*,.mkv,.mov,.m4a,.opus,.amr,.3gp,.caf,.ts">
+        <span class="drop-title" id="drop-title">Choose a recording or drop it here</span>
+        <span class="drop-hint" id="drop-hint">Video or audio · up to <span id="max-mb">2048</span> MB · only the first <span id="minutes-2">30</span> minutes are analysed</span>
       </label>
       <div class="row">
-        <label class="check"><input type="checkbox" id="translate" checked> Include English translation</label>
-        <label class="check"><input type="checkbox" id="find-breaks"> Find the show and the commercial breaks</label>
         <label class="key" id="key-row" hidden>API key <input id="key" type="password" autocomplete="off" spellcheck="false"></label>
       </div>
-      <button id="submit" class="primary" type="submit" disabled>Generate subtitles</button>
+      <button id="submit" class="primary" type="submit" disabled>Find the start</button>
     </form>
     <div id="progress" class="progress" hidden>
       <div class="bar" id="bar-wrap"><span id="bar"></span></div>
@@ -133,36 +178,37 @@
   <section class="card" id="result" hidden aria-labelledby="result-title">
     <div class="result-head"><h2 id="result-title">Result</h2><p id="meta" class="muted"></p></div>
     <p id="note" class="warn" hidden></p>
+    <div class="stamp">
+      <div class="stamp-time" id="stamp"></div>
+      <div class="stamp-sub" id="stamp-sub"></div>
+    </div>
     <video id="player" controls playsinline preload="metadata"></video>
-    <div class="seg" role="group" aria-label="Subtitles shown in the preview">
-      <button type="button" data-track="bg" aria-pressed="true">Bulgarian</button>
-      <button type="button" data-track="en" aria-pressed="false">English</button>
-      <button type="button" data-track="off" aria-pressed="false">Off</button>
+    <div class="player-tools">
+      <button type="button" id="jump" class="primary">Play from the start of the show</button>
+      <span class="muted" id="jump-note"></span>
+      <button type="button" id="copy-json">Copy JSON</button>
     </div>
-    <article class="breaks" id="breaks" hidden>
-      <header><h3>Show and commercial breaks</h3><div><button type="button" id="copy-blocks">Copy JSON</button></div></header>
-      <table><thead><tr><th>From</th><th>To</th><th>What</th><th></th></tr></thead><tbody id="blocks-body"></tbody></table>
+    <article class="requests" id="job-requests" hidden>
+      <header><h3>Provider requests for this job</h3><span class="muted" id="job-requests-note"></span></header>
+      <table><thead><tr><th>Time</th><th>Request</th><th>Model</th><th>Usage</th><th class="num">Cost</th></tr></thead><tbody id="job-requests-body"></tbody></table>
     </article>
-    <div class="tracks">
-      <article><header><h3>Bulgarian</h3><div><button type="button" data-copy="bg">Copy</button><button type="button" data-download="bg">Download .vtt</button></div></header><pre id="vtt-bg"></pre></article>
-      <article><header><h3>English</h3><div><button type="button" data-copy="en">Copy</button><button type="button" data-download="en">Download .vtt</button></div></header><pre id="vtt-en"></pre></article>
-    </div>
   </section>
 
   <section class="card" id="spending" aria-labelledby="spending-title">
     <div class="result-head">
       <h2 id="spending-title">Spending</h2>
-      <div class="head-tools"><p class="muted">Every provider request at list prices, since this server first ran.</p><button type="button" id="spend-refresh">Refresh</button></div>
+      <div class="head-tools"><p class="muted">Every job and every provider request at list prices, since this server first ran.</p><button type="button" id="spend-refresh">Refresh</button></div>
     </div>
     <div class="tiles" role="list">
       <div class="tile" role="listitem"><span class="tile-label">Total spent</span><strong class="tile-value" id="spend-total">–</strong><span class="tile-note" id="spend-total-note">&nbsp;</span></div>
       <div class="tile" role="listitem"><span class="tile-label"><i class="dot el"></i>ElevenLabs · transcription</span><strong class="tile-value" id="spend-el">–</strong><span class="tile-note" id="spend-el-note">&nbsp;</span></div>
-      <div class="tile" role="listitem"><span class="tile-label"><i class="dot an"></i>Claude · translation and breaks</span><strong class="tile-value" id="spend-an">–</strong><span class="tile-note" id="spend-an-note">&nbsp;</span></div>
+      <div class="tile" role="listitem"><span class="tile-label"><i class="dot an"></i>Claude · detection</span><strong class="tile-value" id="spend-an">–</strong><span class="tile-note" id="spend-an-note">&nbsp;</span></div>
     </div>
     <div class="split" id="split" aria-hidden="true" hidden><span class="el"></span><span class="an"></span></div>
+    <h3 class="sub-title" id="jobs-title" hidden>Jobs</h3>
     <div class="spend" id="spend-table" hidden>
       <table>
-        <thead><tr><th>File</th><th>Length</th><th class="num">Transcription</th><th class="num">Translation</th><th class="num">Breaks</th><th class="num">Total</th><th>Last request</th></tr></thead>
+        <thead><tr><th>When</th><th>File</th><th>Analysed</th><th>Claude</th><th class="num">Transcription</th><th class="num">Detection</th><th class="num">Total</th><th></th></tr></thead>
         <tbody id="spend-body"></tbody>
       </table>
     </div>
@@ -179,12 +225,11 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const STAGES = {
-  queued: "Waiting for a free worker", probing: "Reading the file", extracting: "Extracting audio",
-  transcribing: "Transcribing Bulgarian speech", segmenting: "Building subtitle cues", translating: "Translating to English",
-  detecting_breaks: "Finding the show and the commercial breaks",
+  queued: "Waiting for a free worker", probing: "Reading the file", extracting: "Extracting the first minutes of audio",
+  transcribing: "Transcribing the speech", detecting: "Claude is reading the transcript",
 };
-const STAGE_BAR = { queued: 32, probing: 34, extracting: 38, transcribing: 45, segmenting: 82, translating: 84, detecting_breaks: 96 };
-const state = { file: null, busy: false, result: null, resultFile: null, urls: [], trackUrls: {}, timer: null, health: null };
+const STAGE_BAR = { queued: 32, probing: 34, extracting: 38, transcribing: 45, detecting: 85 };
+const state = { file: null, busy: false, result: null, resultFile: null, mediaUrl: null, timer: null, health: null };
 
 function fmtSize(bytes) {
   const units = ["B", "KB", "MB", "GB"]; let i = 0;
@@ -225,11 +270,14 @@ async function loadHealth() {
   try {
     const health = state.health = await (await fetch("/health")).json();
     $("max-mb").textContent = health.limits.max_upload_mb;
+    for (const id of ["minutes", "minutes-2"]) $(id).textContent = health.analysis_minutes;
+    for (const id of ["step", "step-2"]) $(id).textContent = health.analysis_step_minutes;
     $("key-row").hidden = !health.auth_required;
     const ready = health.status === "ok";
-    status.textContent = !ready ? "Not configured" : health.translation_configured ? "Ready" : "Ready · Bulgarian only";
+    status.textContent = ready ? `Ready · ${health.model}` : "Not configured";
     status.className = `status ${ready ? "ok" : "bad"}`;
     if (!health.transcription_configured) showError("The server has no ELEVENLABS_API_KEY, so it cannot transcribe yet.");
+    else if (!health.anthropic_configured) showError("The server has no ANTHROPIC_API_KEY, so Claude cannot read the transcripts yet.");
     else if (!health.ffmpeg_available) showError("FFmpeg is not installed on the server.");
   } catch {
     status.textContent = "Offline"; status.className = "status bad";
@@ -239,15 +287,14 @@ async function loadHealth() {
 
 function renderSnippet() {
   // One line per command: works in bash, cmd and PowerShell alike (-F implies POST).
-  const api = `${location.origin}/v1/subtitles`;
+  const api = `${location.origin}/v1/program-start`;
   const key = state.health && state.health.auth_required ? ' -H "X-API-Key: YOUR_KEY"' : "";
   const curl = `curl${key} -F "file=@recording.mp4"`;
   $("snippet").textContent = [
-    `${curl} "${api}?format=vtt&language=bg" -o recording.bg.vtt`,
-    `${curl} "${api}?format=vtt&language=en" -o recording.en.vtt`,
     `${curl} "${api}"`,
-    `${curl} "${api}?breaks=true"`,
     `${curl} -N "${api}?stream=true"`,
+    `curl${key} "${location.origin}/v1/program-start/<id>"`,
+    `curl${key} -X POST "${location.origin}/v1/spending"`,
   ].join("\n\n");
 }
 
@@ -271,13 +318,11 @@ function upload(event) {
   clearInterval(state.timer);
   state.timer = setInterval(() => { $("elapsed").textContent = fmtTime((performance.now() - started) / 1000); }, 500);
 
-  const params = new URLSearchParams({ stream: "true", translate: String($("translate").checked),
-                                       breaks: String($("find-breaks").checked) });
   const xhr = new XMLHttpRequest();
-  xhr.open("POST", `/v1/subtitles?${params}`);
+  xhr.open("POST", "/v1/program-start?stream=true");
   const key = $("key").value.trim();
-  if (key) { xhr.setRequestHeader("X-API-Key", key); localStorage.setItem("subtitle-api-key", key); }
-  else localStorage.removeItem("subtitle-api-key");
+  if (key) { xhr.setRequestHeader("X-API-Key", key); localStorage.setItem("program-start-api-key", key); }
+  else localStorage.removeItem("program-start-api-key");
   let seen = 0, finished = false;
 
   const consume = () => {
@@ -322,13 +367,15 @@ function upload(event) {
 function handleEvent(event, file) {
   if (event.event === "progress") {
     let label = STAGES[event.stage] || event.stage;
-    let percent = STAGE_BAR[event.stage] || 40;
-    if (event.stage === "translating" && event.total) {
-      label += ` (${event.completed}/${event.total})`;
-      percent = 84 + 15 * (event.completed / event.total);
+    if (event.stage === "transcribing" && event.to_seconds != null) {
+      label = event.pass > 1
+        ? `No show in the first ${fmtTime(event.from_seconds)} · transcribing ${fmtTime(event.from_seconds)} to ${fmtTime(event.to_seconds)}`
+        : `Transcribing the first ${fmtTime(event.to_seconds)}`;
+    } else if (event.stage === "detecting" && event.pass > 1) {
+      label = `Claude is reading the first ${fmtTime(event.analyzed_seconds)} (pass ${event.pass})`;
     }
     $("stage").textContent = `${label}…`;
-    setBar(percent, event.stage === "transcribing" || event.stage === "queued");
+    setBar(STAGE_BAR[event.stage] || 40, ["transcribing", "detecting", "queued"].includes(event.stage));
   } else if (event.event === "result") {
     setBar(100); $("stage").textContent = "Done"; render(event.result, file); return true;
   } else if (event.event === "error") {
@@ -339,46 +386,163 @@ function handleEvent(event, file) {
 
 function render(result, file) {
   state.result = result; state.resultFile = file;
-  const { bg, en } = result.subtitles;
-  $("vtt-bg").textContent = bg;
-  $("vtt-en").textContent = en ?? (result.translation.status === "failed" ? "No English track (see note above)." : "Not requested.");
+  const start = result.program_start;
+  const stamp = $("stamp");
+  stamp.classList.toggle("none", !start.found);
+  stamp.textContent = start.found ? start.timestamp : `Not within the first ${fmtTime(result.analyzed_seconds)}`;
+  const sub = $("stamp-sub");
+  sub.replaceChildren();
+  if (start.title) {
+    const title = document.createElement("strong");
+    title.className = "show-title"; title.textContent = start.title;
+    sub.append(title);
+  } else if (result.detection.status === "complete") {
+    sub.append(document.createTextNode(start.found ? "Show name not said in the first minutes" : "No show begins in the analysed part"));
+  }
+  for (const word of start.keywords || []) {
+    const pill = document.createElement("span");
+    pill.className = "pill"; pill.textContent = word;
+    sub.append(pill);
+  }
   const timing = result.cached ? "reused from an earlier upload" : `processed in ${(result.timings_ms.total / 1000).toFixed(1)} s`;
-  const length = result.duration_seconds ? `${fmtTime(result.duration_seconds)} ` : "";
+  const passes = `${result.passes} ${result.passes === 1 ? "pass" : "passes"}`;
+  const analysed = (result.duration_seconds && result.duration_seconds > result.analyzed_seconds + 1
+    ? `${fmtTime(result.analyzed_seconds)} analysed of ${fmtTime(result.duration_seconds)}` : `${fmtTime(result.analyzed_seconds)} analysed`)
+    + ` in ${passes}`;
   const cost = result.cost;
   const spent = cost ? ` · ${cost.request.usd ? `cost ${fmtUsd(cost.request.usd)}` : "no new cost"}`
                        + ` · ${fmtUsd(cost.media.usd)} for this file so far` : "";
-  $("meta").textContent = `${result.cue_count} cues · ${length}${result.media_type} · ${timing}${spent}`;
+  $("meta").textContent = `${analysed} · ${result.media_type} · ${plural(result.transcript.utterances, "utterance")} · ${timing}${spent}`;
   const notes = [];
-  if (result.translation.status === "failed") notes.push(`English translation failed: ${result.translation.error}`);
-  if (result.breaks?.status === "failed") notes.push(`Break detection failed: ${result.breaks.error}`);
-  if (result.cue_count === 0) notes.push("No speech was detected in this recording.");
+  if (result.detection.status === "skipped") notes.push("No speech was transcribed in the analysed part, so there was nothing for Claude to read.");
   $("note").textContent = notes.join(" "); $("note").hidden = !notes.length;
-  renderBlocks(result.breaks?.blocks);
-  for (const button of document.querySelectorAll("[data-copy='en'],[data-download='en'],[data-track='en']")) button.disabled = !en;
 
-  state.urls.forEach((url) => URL.revokeObjectURL(url)); state.urls = []; state.trackUrls = {};
-  const media = URL.createObjectURL(file); state.urls.push(media);
-  $("player").src = media;
-  for (const [lang, vtt] of Object.entries(result.subtitles)) {
-    if (!vtt) continue;
-    const url = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
-    state.urls.push(url); state.trackUrls[lang] = url;
-  }
-  setTrack("bg");
+  if (state.mediaUrl) URL.revokeObjectURL(state.mediaUrl);
+  state.mediaUrl = URL.createObjectURL(file);
+  const player = $("player");
+  player.src = state.mediaUrl;
+  $("jump").disabled = !start.found;
+  $("jump-note").textContent = start.found ? `Seeks to ${start.timestamp}` : "";
+  if (start.found) player.addEventListener("loadedmetadata", () => { player.currentTime = start.seconds; }, { once: true });
   $("result").hidden = false;
   $("result").scrollIntoView({ behavior: "smooth", block: "start" });
+  loadJobRequests(result);
   loadSpending();
 }
+
+// ----- provider requests -----
+function apiHeaders(json) {
+  const headers = json ? { "Content-Type": "application/json" } : {};
+  const key = $("key").value.trim();
+  if (key) headers["X-API-Key"] = key;
+  return headers;
+}
+async function fetchMediaSpending(id) {
+  const response = await fetch("/v1/spending/media", { method: "POST", headers: apiHeaders(true), body: JSON.stringify({ id }) });
+  if (response.status === 404) return { records: [] };
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return response.json();
+}
+function fmtTimeOfDay(iso) {
+  const date = new Date(iso);
+  return isNaN(date) ? "" : date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+function requestLabel(record) {
+  const d = record.detail || {};
+  if (record.service === "elevenlabs") {
+    const span = d.step ? ` · step ${d.step} (${fmtClock(d.from_seconds)} to ${fmtClock(d.to_seconds)})` : "";
+    return `ElevenLabs · transcription${span}`;
+  }
+  if (record.purpose === "detection") return `Claude · detection${d.pass ? ` · pass ${d.pass} (first ${fmtTime(d.analyzed_seconds)})` : ""}`;
+  return `Claude · ${record.purpose}`;
+}
+function requestUsage(record) {
+  const u = record.usage || {};
+  if (record.service === "elevenlabs") return `${fmtHours(u.audio_seconds || 0)} of audio${u.source === "measured" ? " (measured)" : ""}`;
+  const parts = [`${fmtCount(u.input_tokens || 0)} in`, `${fmtCount(u.output_tokens || 0)} out`];
+  const cached = (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+  if (cached) parts.push(`${fmtCount(cached)} cached`);
+  return parts.join(" · ");
+}
+function requestRows(records, body) {
+  body.replaceChildren();
+  for (const record of records) {
+    const row = document.createElement("tr");
+    const cells = [[fmtTimeOfDay(record.at), "time"], [requestLabel(record), ""], [record.model, ""], [requestUsage(record), ""],
+                   [record.cost_usd == null ? "unpriced" : fmtUsd(record.cost_usd), "num"]];
+    for (const [text, cls] of cells) {
+      const cell = document.createElement("td");
+      cell.textContent = text;
+      if (cls) cell.className = cls;
+      row.append(cell);
+    }
+    body.append(row);
+  }
+}
+function jobRecords(records, job) {
+  // Records written before jobs were identified belong to the "legacy:<file>" job of their file.
+  return job.startsWith("legacy:") ? records.filter((r) => !r.job) : records.filter((r) => r.job === job);
+}
+async function loadJobRequests(result) {
+  const box = $("job-requests"), note = $("job-requests-note"), body = $("job-requests-body");
+  box.hidden = false; body.replaceChildren();
+  box.querySelector("table").hidden = !result.job;
+  if (!result.job) { note.textContent = "Served from the cache: nothing was sent to a provider."; return; }
+  note.textContent = "Loading…";
+  try {
+    const detail = await fetchMediaSpending(result.id);
+    const records = jobRecords(detail.records, result.job);
+    requestRows(records, body);
+    note.textContent = `${plural(records.length, "request")} · ${fmtUsd(result.cost.request.usd)}`;
+  } catch (error) {
+    note.textContent = `Could not load the requests (${error.message}).`;
+  }
+}
+async function toggleJobRequests(row, toggle, job) {
+  const label = plural(job.requests, "request");
+  const next = row.nextElementSibling;
+  if (next && next.classList.contains("details")) { next.remove(); toggle.textContent = `${label} ▸`; return; }
+  const details = document.createElement("tr");
+  details.className = "details";
+  const cell = document.createElement("td");
+  cell.colSpan = 8;
+  const nested = document.createElement("div");
+  nested.className = "nested";
+  nested.innerHTML = '<table><thead><tr><th>Time</th><th>Request</th><th>Model</th><th>Usage</th><th class="num">Cost</th></tr></thead><tbody></tbody></table>';
+  cell.append(nested); details.append(cell); row.after(details);
+  toggle.textContent = `${label} ▾`;
+  const tbody = nested.querySelector("tbody");
+  const message = (text) => { const r = document.createElement("tr"), c = document.createElement("td"); c.colSpan = 5; c.className = "muted"; c.textContent = text; r.append(c); tbody.replaceChildren(r); };
+  message("Loading…");
+  try {
+    const detail = await fetchMediaSpending(job.media_id);
+    requestRows(jobRecords(detail.records, job.job), tbody);
+  } catch (error) {
+    message(`Could not load the requests (${error.message}).`);
+  }
+}
+
+$("jump").addEventListener("click", () => {
+  const start = state.result?.program_start;
+  if (!start?.found) return;
+  const player = $("player");
+  player.currentTime = start.seconds;
+  player.play();
+});
+$("copy-json").addEventListener("click", async () => {
+  if (!state.result) return;
+  const button = $("copy-json");
+  try { await navigator.clipboard.writeText(JSON.stringify(state.result.program_start, null, 2)); button.textContent = "Copied"; }
+  catch { button.textContent = "Copy failed"; }
+  setTimeout(() => { button.textContent = "Copy JSON"; }, 1500);
+});
 
 // ----- spending -----
 async function loadSpending() {
   const note = $("spend-note");
-  const headers = { "Content-Type": "application/json" };
-  const key = $("key").value.trim();
-  if (key) headers["X-API-Key"] = key;
   let data;
   try {
-    const response = await fetch("/v1/spending", { method: "POST", headers, body: JSON.stringify({ limit: 50 }) });
+    const response = await fetch("/v1/spending", { method: "POST", headers: apiHeaders(true), body: JSON.stringify({ limit: 50 }) });
     if (response.status === 401) { note.textContent = "Enter the API key above to see what this server has spent."; return; }
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     data = await response.json();
@@ -393,7 +557,7 @@ function renderSpending(data) {
   const el = data.services.elevenlabs, an = data.services.anthropic;
   $("spend-total").textContent = fmtUsd(data.total_usd);
   $("spend-total-note").textContent = data.requests
-    ? `${plural(data.requests, "provider request")} · ${plural(data.media_count, "file")}` : "No provider requests yet";
+    ? `${plural(data.job_count, "job")} · ${plural(data.requests, "provider request")} · ${plural(data.media_count, "file")}` : "No provider requests yet";
   $("spend-el").textContent = fmtUsd(el.usd);
   $("spend-el-note").textContent = el.requests
     ? `${fmtHours(el.audio_seconds)} of audio · ${plural(el.requests, "request")}` : "No transcriptions yet";
@@ -410,29 +574,43 @@ function renderSpending(data) {
     part.style.flexGrow = amount; part.hidden = !amount;
   }
 
+  // One row per job (one analysis run of one recording); each expands into its provider requests.
   const body = $("spend-body");
   body.replaceChildren();
-  $("spend-table").hidden = !data.media.length;
-  for (const item of data.media) {
+  $("spend-table").hidden = $("jobs-title").hidden = !data.jobs.length;
+  for (const job of data.jobs) {
     const row = document.createElement("tr");
+    const steps = job.purpose_requests.transcription || 0, passes = job.purpose_requests.detection || 0;
+    const other = job.usd - (job.purposes.transcription || 0) - (job.purposes.detection || 0);
+    const tokens = `${fmtCount(job.prompt_tokens)} in · ${fmtCount(job.output_tokens)} out`;
     const cells = [
-      [item.filename || item.id.slice(0, 12), "file"], [item.duration_seconds ? fmtTime(item.duration_seconds) : "–", ""],
-      [fmtUsd(item.purposes.transcription), "num"], [fmtUsd(item.purposes.translation), "num"],
-      [fmtUsd(item.purposes.breaks), "num"], [fmtUsd(item.usd), "num"], [fmtWhen(item.last_at), ""],
+      [fmtWhen(job.first_at), "when"], [job.filename || job.media_id.slice(0, 12), "file"],
+      [steps ? `${fmtHours(job.audio_seconds)} · ${steps} ${steps === 1 ? "step" : "steps"}` : "–", ""],
+      [passes ? `${passes} ${passes === 1 ? "pass" : "passes"} · ${tokens}` : job.prompt_tokens ? tokens : "–", ""],
+      [fmtUsd(job.purposes.transcription || 0), "num"],
+      [fmtUsd(job.purposes.detection || 0) + (other > 0.0000005 ? ` (+${fmtUsd(other)} other)` : ""), "num"],
+      [fmtUsd(job.usd), "num"],
     ];
     for (const [text, cls] of cells) {
       const cell = document.createElement("td");
       cell.textContent = text;
       if (cls) cell.className = cls;
-      if (cls === "file") cell.title = `${item.filename || ""} · ${item.id}`.trim();
+      if (cls === "file") cell.title = `${job.filename || ""} · ${job.media_id} · job ${job.job}`.trim();
       row.append(cell);
     }
+    const action = document.createElement("td");
+    const toggle = document.createElement("button");
+    toggle.type = "button"; toggle.className = "toggle"; toggle.textContent = `${plural(job.requests, "request")} ▸`;
+    toggle.addEventListener("click", () => toggleJobRequests(row, toggle, job));
+    action.append(toggle);
+    row.append(action);
     body.append(row);
   }
 
+  const models = Object.keys(data.models).filter((name) => name.startsWith("claude"));
   const notes = [`List prices: ElevenLabs Scribe ${usd.format(data.pricing.elevenlabs.scribe_usd_per_audio_hour)} per audio hour; `
-                 + "Claude per million tokens; both from the usage each provider reports."];
-  if (data.media_count > data.media.length) notes.push(`Showing the ${data.media.length} most recently used files of ${data.media_count}.`);
+                 + `Claude per million tokens${models.length ? ` (${models.join(", ")})` : ""}; both from the usage each provider reports.`];
+  if (data.job_count > data.jobs.length) notes.push(`Showing the ${data.jobs.length} most recent jobs of ${data.job_count}.`);
   if (data.unpriced_requests) notes.push(`${plural(data.unpriced_requests, "request")} could not be priced (unknown model or tier) and count as $0.`);
   if (data.unrecorded_requests) notes.push(`${plural(data.unrecorded_requests, "request")} could not be written to the records since the server started.`);
   if (data.last_at) notes.push(`Last provider request ${fmtWhen(data.last_at)}.`);
@@ -441,87 +619,13 @@ function renderSpending(data) {
 $("spend-refresh").addEventListener("click", loadSpending);
 $("key").addEventListener("change", loadSpending);
 
-const KIND_LABELS = { program: "Show", break: "Commercial break" };
-function renderBlocks(blocks) {
-  const body = $("blocks-body");
-  body.replaceChildren();
-  $("breaks").hidden = !blocks || !blocks.length;
-  for (const block of blocks || []) {
-    const row = document.createElement("tr");
-    const [from, to, what, action] = ["td", "td", "td", "td"].map((tag) => document.createElement(tag));
-    from.textContent = fmtClock(block.start); to.textContent = fmtClock(block.end);
-    const kind = document.createElement("span");
-    kind.className = `kind ${block.kind}`; kind.textContent = KIND_LABELS[block.kind] || block.kind;
-    what.append(kind, document.createTextNode(block.label || ""));
-    const jump = document.createElement("button");
-    jump.type = "button"; jump.textContent = "Play from here";
-    jump.addEventListener("click", () => { const player = $("player"); player.currentTime = block.start; player.play(); });
-    action.append(jump);
-    row.append(from, to, what, action);
-    body.append(row);
-  }
-}
-$("copy-blocks").addEventListener("click", async () => {
-  if (!state.result?.breaks?.blocks) return;
-  const button = $("copy-blocks");
-  try { await navigator.clipboard.writeText(JSON.stringify(state.result.breaks, null, 2)); button.textContent = "Copied"; }
-  catch { button.textContent = "Copy failed"; }
-  setTimeout(() => { button.textContent = "Copy JSON"; }, 1500);
-});
-
-// Only the selected language is attached to the player. Browsers draw every
-// "showing" track at once, and their automatic caption selection (driven by
-// browser/OS caption preferences) can switch on a second track by itself; with
-// a single <track> element two languages can never appear together.
-const TRACK_LABELS = { bg: "Български", en: "English" };
-function setTrack(lang) {
-  const player = $("player");
-  player.querySelectorAll("track").forEach((track) => track.remove());
-  const url = state.trackUrls[lang];
-  if (url) {
-    const track = document.createElement("track");
-    Object.assign(track, { kind: "subtitles", srclang: lang, label: TRACK_LABELS[lang], src: url, default: true });
-    player.append(track);
-    track.track.mode = "showing";
-  }
-  showSelectedTrack(url ? lang : "off");
-}
-function showSelectedTrack(lang) {
-  for (const button of document.querySelectorAll("[data-track]")) button.setAttribute("aria-pressed", String(button.dataset.track === lang));
-}
-// Keep the buttons truthful when the player's own CC control hides or shows the track.
-$("player").textTracks.addEventListener("change", () => {
-  const track = $("player").textTracks[0];
-  showSelectedTrack(track && track.mode === "showing" ? track.language : "off");
-});
-
-document.addEventListener("click", async (event) => {
-  const button = event.target.closest("button");
-  if (!button || !state.result) return;
-  const { copy, download, track } = button.dataset;
-  if (track) setTrack(track);
-  const lang = copy || download;
-  const vtt = lang && state.result.subtitles[lang];
-  if (!vtt) return;
-  if (copy) {
-    try { await navigator.clipboard.writeText(vtt); button.textContent = "Copied"; }
-    catch { button.textContent = "Copy failed"; }
-    setTimeout(() => { button.textContent = "Copy"; }, 1500);
-  } else {
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
-    link.download = `${(state.resultFile?.name || "subtitles").replace(/\.[^.]+$/, "")}.${lang}.vtt`;
-    link.click(); setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-  }
-});
-
 const drop = $("drop");
 $("file").addEventListener("change", (e) => pickFile(e.target.files[0]));
 for (const type of ["dragenter", "dragover"]) drop.addEventListener(type, (e) => { e.preventDefault(); drop.classList.add("over"); });
 for (const type of ["dragleave", "drop"]) drop.addEventListener(type, () => drop.classList.remove("over"));
 drop.addEventListener("drop", (e) => { e.preventDefault(); pickFile(e.dataTransfer.files[0]); });
 $("form").addEventListener("submit", upload);
-$("key").value = localStorage.getItem("subtitle-api-key") || "";
+$("key").value = localStorage.getItem("program-start-api-key") || localStorage.getItem("subtitle-api-key") || "";
 loadHealth();
 loadSpending();
 </script>

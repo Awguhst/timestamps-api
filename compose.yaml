@@ -1,5 +1,5 @@
 # Local Docker deployment. Reuses the studio-data volume of the earlier
-# Subtitle Studio so the lifetime translation spending ledger carries over.
+# subtitle versions so the spending ledger and records carry over.
 services:
   studio:
     build: .

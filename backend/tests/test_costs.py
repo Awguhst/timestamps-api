@@ -7,10 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.costs import (ANTHROPIC_PRICES, CostError, CostTracker, Media, anthropic_cost,
-                       billed_audio_seconds)
+from app.config import DEFAULT_MODEL
+from app.costs import (ANTHROPIC_PRICES, CostError, CostTracker, Media, anthropic_cost, billed_audio_seconds,
+                       priced_models, worst_case_rates)
 
-MEDIA = Media("a" * 64, "clip.mp4", 3.0)
+MEDIA = Media("a" * 64, "clip.mp4", 3.0, job="job-a")
 
 
 def usage(**counts):
@@ -20,21 +21,26 @@ def usage(**counts):
 
 
 # ----- pricing ----------------------------------------------------------------
-def test_haiku_4_5_is_priced_per_token_with_cache_multipliers():
-    amount, counts, rates = anthropic_cost("claude-haiku-4-5-20251001", usage(
+def test_opus_5_5_is_priced_per_token_with_cache_multipliers():
+    amount, counts, rates = anthropic_cost("claude-opus-5-5", usage(
         input_tokens=1000, output_tokens=200, cache_read_input_tokens=400, cache_creation_input_tokens=300))
-    # $1 / $5 per MTok; cache reads at 0.1x, 5-minute cache writes at 1.25x the input price.
-    assert amount == Decimal("0.002415")
+    # $4 / $20 per MTok; cache reads $0.20, 5-minute cache writes at 1.25x the input price.
+    assert amount == Decimal("0.00958")   # 4000 + 4000 + 80 + 1500 microdollars
     assert counts["cache_write_5m_tokens"] == 300 and counts["cache_write_1h_tokens"] == 0
-    assert rates["input"] == 1 and rates["output"] == 5 and rates["cache_read"] == 0.1 and rates["cache_write_5m"] == 1.25
+    assert rates["input"] == 4 and rates["output"] == 20 and rates["cache_read"] == 0.2 and rates["cache_write_5m"] == 5
 
 
 def test_one_hour_cache_writes_cost_twice_the_input_price():
     breakdown = SimpleNamespace(ephemeral_5m_input_tokens=100, ephemeral_1h_input_tokens=200)
-    amount, counts, _ = anthropic_cost("claude-haiku-4-5-20251001",
-                                       usage(cache_creation_input_tokens=300, cache_creation=breakdown))
+    amount, counts, _ = anthropic_cost("claude-opus-5-5", usage(cache_creation_input_tokens=300, cache_creation=breakdown))
     assert counts["cache_write_5m_tokens"] == 100 and counts["cache_write_1h_tokens"] == 200
-    assert amount == Decimal("0.000525")   # 100 x 1.25 + 200 x 2, per million
+    assert amount == Decimal("0.0021")   # 100 x 5 + 200 x 8, per million
+
+
+def test_sonnet_5_5_has_its_own_cache_read_rate():
+    amount, _, rates = anthropic_cost("claude-sonnet-5-5", usage(input_tokens=1000, output_tokens=100,
+                                                                 cache_read_input_tokens=1000))
+    assert amount == Decimal("0.0031") and rates["cache_read"] == 0.1   # 2000 + 1000 + 100 microdollars
 
 
 def test_haiku_5_5_moves_to_the_long_context_tier_above_100k_prompt_tokens():
@@ -48,17 +54,24 @@ def test_haiku_5_5_moves_to_the_long_context_tier_above_100k_prompt_tokens():
 
 
 def test_batch_tier_costs_half_and_unknown_models_or_tiers_are_unpriced():
-    half, counts, _ = anthropic_cost("claude-haiku-4-5-20251001", usage(input_tokens=1000, service_tier="batch"))
-    assert half == Decimal("0.0005") and counts["service_tier"] == "batch"
-    for model, extra in (("claude-opus-5-5", {}), ("claude-haiku-4-5-20251001", {"service_tier": "priority"}),
-                         ("claude-haiku-4-5-20251001", {"speed": "fast"})):
+    half, counts, _ = anthropic_cost("claude-opus-5-5", usage(input_tokens=1000, service_tier="batch"))
+    assert half == Decimal("0.002") and counts["service_tier"] == "batch"
+    for model, extra in (("claude-opus-4-1", {}), ("claude-opus-5-5", {"service_tier": "priority"}),
+                         ("claude-opus-5-5", {"speed": "fast"})):
         amount, counts, rates = anthropic_cost(model, usage(input_tokens=1000, **extra))
         assert amount is None and rates == {} and counts["input_tokens"] == 1000
 
 
+def test_worst_case_rates_come_from_the_most_expensive_tier():
+    assert worst_case_rates("claude-opus-5-5") == (Decimal("4"), Decimal("20"))
+    assert worst_case_rates("claude-haiku-5-5") == (Decimal("0.50"), Decimal("2.50"))
+    assert worst_case_rates("claude-opus-4-1") is None
+    assert DEFAULT_MODEL in priced_models() and set(priced_models()) == set(ANTHROPIC_PRICES)
+
+
 def test_bad_usage_values_count_as_zero():
-    amount, counts, _ = anthropic_cost("claude-haiku-4-5-20251001", usage(input_tokens=None, output_tokens=-5,
-                                                                          cache_read_input_tokens=True))
+    amount, counts, _ = anthropic_cost("claude-opus-5-5", usage(input_tokens=None, output_tokens=-5,
+                                                                cache_read_input_tokens=True))
     assert amount == 0 and counts["input_tokens"] == 0 and counts["output_tokens"] == 0
 
 
@@ -79,41 +92,56 @@ def test_invalid_scribe_rates_are_rejected(tmp_path, rate):
 def test_records_are_priced_stored_and_summarised_across_restarts(tmp_path):
     path = tmp_path / "costs.jsonl"
     tracker = CostTracker(path, 0.20)
-    assert tracker.record_transcription(MEDIA, "scribe_v2", 90, "audio_duration_secs") == Decimal("0.005")
-    assert tracker.record_anthropic(MEDIA, "translation", "claude-haiku-4-5-20251001",
-                                    usage(input_tokens=500, output_tokens=100)) == Decimal("0.001")
-    assert tracker.record_anthropic(MEDIA, "breaks", "claude-haiku-5-5",
-                                    usage(input_tokens=500, output_tokens=100)) == Decimal("0.0001")
-    other = Media("b" * 64, "memo.m4a", 600.0)
+    assert tracker.record_transcription(MEDIA, "scribe_v2", 90, "audio_duration_secs",
+                                        detail={"step": 1, "from_seconds": 0, "to_seconds": 90.0}) == Decimal("0.005")
+    assert tracker.record_anthropic(MEDIA, "detection", "claude-opus-5-5",
+                                    usage(input_tokens=500, output_tokens=100, cache_read_input_tokens=50),
+                                    detail={"pass": 1, "analyzed_seconds": 90.0}) == Decimal("0.00401")
+    other = Media("b" * 64, "memo.m4a", 600.0, job="job-b")
     tracker.record_transcription(other, "scribe_v2", 600, "measured")
+    tracker.record_anthropic(other, "detection", "claude-haiku-5-5", usage(input_tokens=500, output_tokens=100))
 
     lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    assert [line["purpose"] for line in lines] == ["transcription", "translation", "breaks", "transcription"]
+    assert [line["purpose"] for line in lines] == ["transcription", "detection", "transcription", "detection"]
     assert lines[0]["cost_usd"] == "0.005000000" and lines[0]["usage"] == {"audio_seconds": 90.0, "source": "audio_duration_secs"}
-    assert lines[1]["usage"]["input_tokens"] == 500 and lines[1]["rates"]["output"] == 5
+    assert lines[0]["job"] == "job-a" and lines[0]["detail"] == {"step": 1, "from_seconds": 0, "to_seconds": 90.0}
+    assert lines[1]["usage"]["input_tokens"] == 500 and lines[1]["rates"]["output"] == 20
+    assert lines[1]["detail"] == {"pass": 1, "analyzed_seconds": 90.0} and lines[2]["detail"] is None
     assert lines[1]["media_id"] == MEDIA.id and lines[1]["filename"] == "clip.mp4" and lines[1]["duration_seconds"] == 3.0
 
     restarted = CostTracker(path, 0.20)   # nothing is kept in memory between processes
     summary = restarted.summary()
-    assert summary["total_usd"] == pytest.approx(0.005 + 0.001 + 0.0001 + 600 * 0.20 / 3600, abs=1e-6)
+    assert summary["total_usd"] == pytest.approx(0.005 + 0.00401 + 600 * 0.20 / 3600 + 0.0001, abs=1e-6)
     assert summary["requests"] == 4 and summary["media_count"] == 2 and summary["unpriced_requests"] == 0
+    # One entry per job (analysis run), most recent first, saying what each paid for.
+    assert summary["job_count"] == 2 and [job["job"] for job in summary["jobs"]] == ["job-b", "job-a"]
+    job = summary["jobs"][1]
+    assert job["media_id"] == MEDIA.id and job["filename"] == "clip.mp4" and job["requests"] == 2
+    assert job["purpose_requests"] == {"transcription": 1, "detection": 1}
+    assert job["audio_seconds"] == 90.0 and job["prompt_tokens"] == 550 and job["output_tokens"] == 100
+    assert job["usd"] == pytest.approx(0.00901) and job["purposes"]["detection"] == pytest.approx(0.00401)
+    assert job["first_at"] == lines[0]["at"] and job["last_at"] == lines[1]["at"]
     assert summary["services"]["elevenlabs"] == {"usd": pytest.approx(0.038333), "requests": 2, "audio_seconds": 690.0}
-    assert summary["services"]["anthropic"] == {"usd": 0.0011, "requests": 2, "input_tokens": 1000, "output_tokens": 200,
-                                                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
-    assert summary["purposes"]["breaks"] == {"usd": 0.0001, "requests": 1}
-    assert summary["models"]["claude-haiku-4-5-20251001"] == {"usd": 0.001, "requests": 1}
+    assert summary["services"]["anthropic"] == {"usd": 0.00411, "requests": 2, "input_tokens": 1000, "output_tokens": 200,
+                                                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 50}
+    assert summary["purposes"]["detection"] == {"usd": 0.00411, "requests": 2}
+    assert summary["models"]["claude-opus-5-5"] == {"usd": 0.00401, "requests": 1}
+    assert summary["models"]["claude-haiku-5-5"] == {"usd": 0.0001, "requests": 1}
     assert [entry["id"] for entry in summary["media"]] == [other.id, MEDIA.id]   # most recently used first
     clip = summary["media"][1]
-    assert clip["filename"] == "clip.mp4" and clip["duration_seconds"] == 3.0 and clip["requests"] == 3
-    assert clip["usd"] == pytest.approx(0.0061) and clip["services"] == {"elevenlabs": 0.005, "anthropic": 0.0011}
-    assert clip["purposes"] == {"transcription": 0.005, "translation": 0.001, "breaks": 0.0001}
+    assert clip["filename"] == "clip.mp4" and clip["duration_seconds"] == 3.0 and clip["requests"] == 2
+    assert clip["usd"] == pytest.approx(0.00901) and clip["services"] == {"elevenlabs": 0.005, "anthropic": 0.00401}
+    assert clip["purposes"] == {"transcription": 0.005, "detection": 0.00401}
+    assert clip["purpose_requests"] == {"transcription": 1, "detection": 1} and clip["prompt_tokens"] == 550
     assert summary["pricing"]["elevenlabs"]["scribe_usd_per_audio_hour"] == 0.2
+    assert summary["pricing"]["anthropic_usd_per_mtok"]["claude-opus-5-5"][0]["cache_read"] == 0.2
     assert summary["pricing"]["anthropic_usd_per_mtok"]["claude-haiku-5-5"][1]["input"] == 0.5
     assert summary["first_at"] == lines[0]["at"] and summary["last_at"] == lines[3]["at"]
 
     detail = restarted.media(MEDIA.id)
-    assert detail["usd"] == pytest.approx(0.0061) and len(detail["records"]) == 3
-    assert detail["records"][2]["cost_usd"] == 0.0001 and detail["records"][2]["model"] == "claude-haiku-5-5"
+    assert detail["usd"] == pytest.approx(0.00901) and len(detail["records"]) == 2
+    assert detail["records"][1]["cost_usd"] == 0.00401 and detail["records"][1]["model"] == "claude-opus-5-5"
+    assert detail["records"][1]["job"] == "job-a" and detail["records"][1]["detail"]["pass"] == 1
     assert not any(key.startswith("_") for key in detail["records"][0])
     assert restarted.media("c" * 64) is None
 
@@ -122,12 +150,12 @@ def test_the_cost_of_one_request_is_what_was_recorded_since_it_started(tmp_path)
     tracker = CostTracker(tmp_path / "costs.jsonl", 0.20)
     tracker.record_transcription(MEDIA, "scribe_v2", 3600, "measured")
     started = tracker.now()
-    tracker.record_anthropic(MEDIA, "translation", "claude-haiku-4-5-20251001", usage(input_tokens=1000))
-    tracker.record_anthropic(Media("b" * 64), "translation", "claude-haiku-4-5-20251001", usage(input_tokens=1000))
+    tracker.record_anthropic(MEDIA, "detection", "claude-opus-5-5", usage(input_tokens=1000))
+    tracker.record_anthropic(Media("b" * 64), "detection", "claude-opus-5-5", usage(input_tokens=1000))
     cost = tracker.cost_of(MEDIA.id, started)
     assert cost == {"currency": "USD",
-                    "request": {"usd": 0.001, "services": {"elevenlabs": 0.0, "anthropic": 0.001}, "requests": 1},
-                    "media": {"usd": 0.201, "services": {"elevenlabs": 0.2, "anthropic": 0.001}, "requests": 2}}
+                    "request": {"usd": 0.004, "services": {"elevenlabs": 0.0, "anthropic": 0.004}, "requests": 1},
+                    "media": {"usd": 0.204, "services": {"elevenlabs": 0.2, "anthropic": 0.004}, "requests": 2}}
     assert tracker.cost_of(MEDIA.id)["request"]["requests"] == 0
     assert tracker.cost_of("c" * 64)["media"]["usd"] == 0
 
@@ -146,10 +174,10 @@ def test_summaries_can_be_narrowed_by_time_and_recording(tmp_path):
     assert tracker.summary(limit=1)["media_count"] == 2 and len(tracker.summary(limit=1)["media"]) == 1
 
 
-def test_unpriced_and_damaged_records_never_hide_the_rest(tmp_path):
+def test_unpriced_damaged_and_legacy_records_never_hide_the_rest(tmp_path):
     path = tmp_path / "costs.jsonl"
     tracker = CostTracker(path, 0.20)
-    tracker.record_anthropic(MEDIA, "translation", "claude-opus-5-5", usage(input_tokens=1000))
+    tracker.record_anthropic(MEDIA, "detection", "claude-opus-4-1", usage(input_tokens=1000))
     tracker.record_transcription(MEDIA, "scribe_v2", 3600, "measured")
     with path.open("a", encoding="utf-8") as handle:
         handle.write('{"v": 1, "service": "elevenlabs"\n')          # a write cut short by a crash
@@ -157,11 +185,18 @@ def test_unpriced_and_damaged_records_never_hide_the_rest(tmp_path):
                      '"usage": {}, "at": "2026-01-01T00:00:00+00:00", "cost_usd": "1"}\n')   # unknown version
         handle.write('{"v": 1, "service": "anthropic", "purpose": "x", "model": "m", "media_id": "a", '
                      '"usage": {}, "at": "2026-01-01T00:00:00+00:00", "cost_usd": "-1"}\n')  # impossible amount
+        # A record written by the earlier subtitle version of this server still counts.
+        handle.write('{"v": 1, "service": "anthropic", "purpose": "translation", "model": "claude-haiku-4-5-20251001", '
+                     '"media_id": "' + "d" * 64 + '", "filename": "old.mp4", "duration_seconds": 10, '
+                     '"usage": {"input_tokens": 10}, "rates": {}, "at": "2026-01-01T00:00:00+00:00", "cost_usd": "0.5"}\n')
     summary = tracker.summary()
-    assert summary["requests"] == 2 and summary["unpriced_requests"] == 1 and summary["unreadable_lines"] == 3
-    assert summary["total_usd"] == 0.2
-    assert summary["media"][0]["unpriced_requests"] == 1
+    assert summary["requests"] == 3 and summary["unpriced_requests"] == 1 and summary["unreadable_lines"] == 3
+    assert summary["total_usd"] == 0.7 and summary["purposes"]["translation"] == {"usd": 0.5, "requests": 1}
+    assert summary["media"][0]["unpriced_requests"] == 1   # most recently used first; the legacy record is older
     assert tracker.media(MEDIA.id)["records"][0]["cost_usd"] is None
+    # A record without a job id is grouped into a per-recording "legacy" job.
+    assert summary["job_count"] == 2 and [job["job"] for job in summary["jobs"]] == ["job-a", "legacy:" + "d" * 64]
+    assert summary["jobs"][1]["purpose_requests"] == {"transcription": 0, "detection": 0, "translation": 1}
 
 
 def test_concurrent_recorders_lose_nothing(tmp_path):
@@ -185,10 +220,3 @@ def test_new_records_are_seen_without_a_restart(tmp_path):
     assert reader.summary()["requests"] == 1
     writer.record_transcription(MEDIA, "scribe_v2", 60, "measured")
     assert reader.summary()["requests"] == 2
-
-
-def test_price_list_covers_the_pinned_models():
-    from app.breaks import MODEL as BREAKS_MODEL
-    from app.translation import MODEL as TRANSLATION_MODEL
-    for model in (TRANSLATION_MODEL, BREAKS_MODEL):
-        assert any(model.startswith(prefix) for prefix in ANTHROPIC_PRICES), model

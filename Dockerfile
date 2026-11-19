@@ -1,4 +1,4 @@
-# Bulgarian Subtitle API: FastAPI + FFmpeg. Works on Railway as-is (listens on $PORT).
+# Programme Start API: FastAPI + FFmpeg. Works on Railway as-is (listens on $PORT).
 FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

@@ -8,18 +8,20 @@ is separate from the lifetime *cap* in ``budget.py``, which deliberately
 over-reserves; the amounts here are what the price lists charge for the usage
 the providers reported.
 
-Prices (checked 2026-11-16):
+Prices (list prices, checked 2026-11-19):
 
 - ElevenLabs Scribe v2: $0.20 per hour of audio, billed in US dollars pro rata
   (https://elevenlabs.io/pricing/api). The ``audio_duration_secs`` the API
   reports is the billed length; the measured length of the extracted audio is
-  the fallback. ``ELEVENLABS_STT_USD_PER_HOUR`` overrides the rate.
-- Claude Haiku 4.5: $1 / $5 per million input / output tokens; cache writes at
-  1.25x (5-minute) or 2x (1-hour) the input price, cache reads at 0.1x.
+  the fallback. Only the analysed part of a recording is ever sent.
+  ``ELEVENLABS_STT_USD_PER_HOUR`` overrides the rate.
+- Claude Opus 5.5: $4 / $20 per million input / output tokens; cache reads
+  $0.20, cache writes at 1.25x (5-minute) or 2x (1-hour) the input price.
+- Claude Sonnet 5.5: $2 / $10; cache reads $0.10, the same write multipliers.
 - Claude Haiku 5.5: $0.10 / $0.50 for prompts up to 100k tokens, $0.50 / $2.50
-  above that, with the same cache multipliers. Batch requests cost half. The
-  translation and break-detection requests are pinned to standard capacity
-  (``service_tier="standard_only"``), so priority-tier rates never apply.
+  above that; cache reads at 0.1x, the same write multipliers.
+  Batch requests cost half. The detection requests are pinned to standard
+  capacity (``service_tier="standard_only"``), so priority-tier rates never apply.
 """
 from __future__ import annotations
 
@@ -41,7 +43,7 @@ MTOK = Decimal(1_000_000)
 NANO = Decimal("0.000000001")   # amounts are stored to the nanodollar
 MICRO = Decimal("0.000001")     # and reported to the microdollar
 SERVICES = ("elevenlabs", "anthropic")
-PURPOSES = ("transcription", "translation", "breaks")
+PURPOSES = ("transcription", "detection")
 TOKEN_COUNTS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
 DEFAULT_SCRIBE_USD_PER_HOUR = Decimal("0.20")
 ZERO = {"usd": 0.0, "services": {name: 0.0 for name in SERVICES}, "requests": 0}
@@ -54,10 +56,11 @@ class CostError(ValueError):
 
 @dataclass(frozen=True)
 class Media:
-    """The recording a provider request was made for."""
+    """The recording a provider request was made for, and the job (one analysis run) it belongs to."""
     id: str
     filename: str | None = None
     duration_seconds: float | None = None
+    job: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,16 +78,34 @@ class TokenRates:
                 "cache_read": float(self.cache_read)}
 
 
-def _rates(input_price: str, output_price: str) -> TokenRates:
+def _rates(input_price: str, output_price: str, cache_read: str | None = None) -> TokenRates:
     base, output = Decimal(input_price), Decimal(output_price)
-    return TokenRates(base, output, base * Decimal("1.25"), base * 2, base / 10)
+    read = Decimal(cache_read) if cache_read is not None else base / 10
+    return TokenRates(base, output, base * Decimal("1.25"), base * 2, read)
 
 
 # Model id prefix -> ((largest prompt size the rates apply to, rates), ...), smallest tier first.
 ANTHROPIC_PRICES: dict[str, tuple[tuple[int | None, TokenRates], ...]] = {
-    "claude-haiku-4-5": ((None, _rates("1", "5")),),
+    "claude-opus-5-5": ((None, _rates("4", "20", cache_read="0.20")),),
+    "claude-sonnet-5-5": ((None, _rates("2", "10", cache_read="0.10")),),
     "claude-haiku-5-5": ((100_000, _rates("0.10", "0.50")), (None, _rates("0.50", "2.50"))),
 }
+
+
+def priced_models() -> tuple[str, ...]:
+    """The model ids (prefixes) the price list covers."""
+    return tuple(ANTHROPIC_PRICES)
+
+
+def worst_case_rates(model: str) -> tuple[Decimal, Decimal] | None:
+    """(input, output) USD per million tokens of the most expensive tier of
+    ``model`` (numerically the same as microdollars per token), or None when
+    the model is not in the price list. Used to reserve a request's ceiling."""
+    tiers = next((tiers for prefix, tiers in ANTHROPIC_PRICES.items() if str(model).startswith(prefix)), None)
+    if tiers is None:
+        return None
+    rates = max((rates for _, rates in tiers), key=lambda rates: rates.input)
+    return rates.input, rates.output
 TIER_MULTIPLIERS = {"standard": Decimal(1), "batch": Decimal("0.5")}
 
 
@@ -207,25 +228,29 @@ class CostTracker:
         return pricing(self.scribe_usd_per_hour)
 
     # ----- recording -----------------------------------------------------
-    def record_transcription(self, media: Media, model: str, audio_seconds: float, source: str) -> Decimal:
+    def record_transcription(self, media: Media, model: str, audio_seconds: float, source: str,
+                             detail: dict | None = None) -> Decimal:
+        """``detail`` says which part of the recording this was (``step``, ``from_seconds``, ``to_seconds``)."""
         seconds = Decimal(str(audio_seconds))
         if not seconds.is_finite() or seconds < 0:
             raise CostError("Invalid audio length.")
         amount = seconds * self.scribe_usd_per_hour / 3600
         self._append({"service": "elevenlabs", "purpose": "transcription", "model": model,
                       "usage": {"audio_seconds": float(seconds), "source": source},
-                      "rates": {"usd_per_audio_hour": float(self.scribe_usd_per_hour)}}, media, amount)
+                      "rates": {"usd_per_audio_hour": float(self.scribe_usd_per_hour)}, "detail": detail}, media, amount)
         return amount
 
-    def record_anthropic(self, media: Media, purpose: str, model: str, usage) -> Decimal | None:
+    def record_anthropic(self, media: Media, purpose: str, model: str, usage, detail: dict | None = None) -> Decimal | None:
+        """``detail`` says which pass this was (``pass``, ``analyzed_seconds``)."""
         amount, counts, rates = anthropic_cost(model, usage)
         self._append({"service": "anthropic", "purpose": purpose, "model": str(model),
-                      "usage": counts, "rates": rates}, media, amount)
+                      "usage": counts, "rates": rates, "detail": detail}, media, amount)
         return amount
 
     def _append(self, record: dict, media: Media, amount: Decimal | None):
         record = {"v": VERSION, "at": self.now().isoformat(timespec="microseconds"), **record,
                   "media_id": media.id, "filename": media.filename, "duration_seconds": media.duration_seconds,
+                  "job": media.job,
                   "cost_usd": None if amount is None else str(amount.quantize(NANO, ROUND_HALF_UP))}
         line = json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
         try:
@@ -296,11 +321,19 @@ class CostTracker:
         return {"currency": "USD", "request": self._totals(recent), "media": self._totals(mine)}
 
     @staticmethod
-    def _media_entry(record: dict) -> dict:
-        return {"id": record["media_id"], "filename": None, "duration_seconds": None,
+    def _entry(record: dict, **identity) -> dict:
+        """An empty aggregate (for one recording or one job) that ``_add`` fills."""
+        return {**identity, "filename": None, "duration_seconds": None,
                 "usd": Decimal(0), "services": {name: Decimal(0) for name in SERVICES},
                 "purposes": {name: Decimal(0) for name in PURPOSES},
-                "requests": 0, "unpriced_requests": 0, "_first": record["_at"], "_last": record["_at"]}
+                "purpose_requests": {name: 0 for name in PURPOSES},
+                "requests": 0, "unpriced_requests": 0, "audio_seconds": 0.0, "prompt_tokens": 0, "output_tokens": 0,
+                "_first": record["_at"], "_last": record["_at"]}
+
+    @staticmethod
+    def _job_key(record: dict) -> str:
+        # Records written before jobs were identified are grouped per recording.
+        return record.get("job") or f"legacy:{record['media_id']}"
 
     @staticmethod
     def _add(entry: dict, record: dict):
@@ -311,7 +344,15 @@ class CostTracker:
             amount = Decimal(0)
         entry["usd"] += amount
         entry["services"][record["service"]] += amount
-        entry["purposes"][record["purpose"]] = entry["purposes"].get(record["purpose"], Decimal(0)) + amount
+        purpose = record["purpose"]
+        entry["purposes"][purpose] = entry["purposes"].get(purpose, Decimal(0)) + amount
+        entry["purpose_requests"][purpose] = entry["purpose_requests"].get(purpose, 0) + 1
+        usage = record["usage"]
+        if record["service"] == "elevenlabs":
+            entry["audio_seconds"] += float(usage.get("audio_seconds") or 0)
+        else:
+            entry["prompt_tokens"] += sum(int(usage.get(name) or 0) for name in TOKEN_COUNTS if name != "output_tokens")
+            entry["output_tokens"] += int(usage.get("output_tokens") or 0)
         if record.get("filename"):
             entry["filename"] = record["filename"]
         if record.get("duration_seconds"):
@@ -324,21 +365,22 @@ class CostTracker:
                 "usd": _usd(entry["usd"]),
                 "services": {k: _usd(v) for k, v in entry["services"].items()},
                 "purposes": {k: _usd(v) for k, v in entry["purposes"].items()},
+                "audio_seconds": round(entry["audio_seconds"], 1),
                 "first_at": entry["_first"].isoformat(), "last_at": entry["_last"].isoformat()}
 
     def media(self, media_id: str) -> dict | None:
-        """One recording's spending with every provider request behind it."""
+        """One recording's spending with every provider request behind it, in order."""
         mine = self._select(media_id=media_id)
         if not mine:
             return None
-        entry = self._media_entry(mine[0])
+        entry = self._entry(mine[0], id=media_id)
         for record in mine:
             self._add(entry, record)
         return {**self._finish(entry), "records": [_public(r) for r in mine]}
 
     def summary(self, since: datetime | None = None, until: datetime | None = None,
                 media_id: str | None = None, limit: int = 100) -> dict:
-        """Totals, per service, purpose, model and recording."""
+        """Totals, per service, purpose, model, recording and job (one analysis run)."""
         selected = self._select(since, until, media_id)
         services: dict[str, dict] = {name: {"usd": Decimal(0), "requests": 0} for name in SERVICES}
         services["elevenlabs"]["audio_seconds"] = 0.0
@@ -346,6 +388,7 @@ class CostTracker:
         purposes: dict[str, dict] = {name: {"usd": Decimal(0), "requests": 0} for name in PURPOSES}
         models: dict[str, dict] = {}
         media: dict[str, dict] = {}
+        jobs: dict[str, dict] = {}
         total, unpriced = Decimal(0), 0
         for record in selected:
             amount = record["_cost"]
@@ -365,20 +408,25 @@ class CostTracker:
                 item = bucket.setdefault(key, {"usd": Decimal(0), "requests": 0})
                 item["usd"] += amount
                 item["requests"] += 1
-            self._add(media.setdefault(record["media_id"], self._media_entry(record)), record)
+            self._add(media.setdefault(record["media_id"], self._entry(record, id=record["media_id"])), record)
+            job = self._job_key(record)
+            self._add(jobs.setdefault(job, self._entry(record, job=job, media_id=record["media_id"])), record)
 
         def money(bucket: dict) -> dict:
             return {name: {**item, "usd": _usd(item["usd"])} for name, item in bucket.items()}
 
-        ordered = sorted(media.values(), key=lambda entry: entry["_last"], reverse=True)
+        def latest(bucket: dict) -> list[dict]:
+            ordered = sorted(bucket.values(), key=lambda entry: entry["_last"], reverse=True)
+            return [self._finish(entry) for entry in ordered[:limit]]
+
         first = min((r["_at"] for r in selected), default=None)
         last = max((r["_at"] for r in selected), default=None)
         since, until = _aware(since), _aware(until)
         return {"currency": "USD", "total_usd": _usd(total), "requests": len(selected),
                 "unpriced_requests": unpriced, "unrecorded_requests": self.write_failures,
-                "unreadable_lines": self.skipped_lines, "media_count": len(media),
+                "unreadable_lines": self.skipped_lines, "media_count": len(media), "job_count": len(jobs),
                 "services": money(services), "purposes": money(purposes), "models": money(models),
-                "media": [self._finish(entry) for entry in ordered[:limit]],
+                "media": latest(media), "jobs": latest(jobs),
                 "first_at": first.isoformat() if first else None,
                 "last_at": last.isoformat() if last else None,
                 "pricing": self.pricing,

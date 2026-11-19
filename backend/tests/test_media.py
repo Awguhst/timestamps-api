@@ -32,7 +32,12 @@ def test_real_duration_is_measured_and_extraction_is_capped(media_files, tmp_pat
     measured = media.extract_audio(media_files["lying_short"], tmp_path / "a.mp3")
     assert measured == pytest.approx(30, abs=0.5)  # ...the extracted audio is measured
     capped = media.extract_audio(media_files["lying_long"], tmp_path / "b.mp3", max_seconds=60)
-    assert capped == pytest.approx(61, abs=0.5)  # never decodes (or bills) far past a limit
+    assert capped == pytest.approx(60, abs=0.1)  # only the analysed part is decoded (or billed)
+    # The next step starts exactly where the first ended, however badly the container seeks.
+    rest = media.extract_audio(media_files["lying_long"], tmp_path / "c.mp3", max_seconds=60, start_seconds=60)
+    assert rest == pytest.approx(15, abs=0.5)
+    with pytest.raises(media.MediaError):   # a step beyond the end of the recording has no audio
+        media.extract_audio(media_files["lying_long"], tmp_path / "d.mp3", max_seconds=60, start_seconds=120)
 
 
 def test_video_without_audio_is_rejected(media_files):
