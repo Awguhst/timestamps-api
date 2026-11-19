@@ -40,6 +40,15 @@ def test_real_duration_is_measured_and_extraction_is_capped(media_files, tmp_pat
         media.extract_audio(media_files["lying_long"], tmp_path / "d.mp3", max_seconds=60, start_seconds=120)
 
 
+def test_the_real_length_is_measured_by_decoding(media_files):
+    assert media.measure_duration(media_files["lying_long"]) == pytest.approx(75, abs=0.5)   # the container says ~12
+    assert media.measure_duration(media_files["streamed_webm"]) == pytest.approx(3, abs=0.2)  # no duration header at all
+    assert media.measure_duration(media_files["video"]) == pytest.approx(3, abs=0.2)
+    for name in ("text", "playlist"):
+        with pytest.raises(media.MediaError):
+            media.measure_duration(media_files[name])
+
+
 def test_video_without_audio_is_rejected(media_files):
     with pytest.raises(media.MediaError, match="no audio") as error:
         media.probe(media_files["silent_video"])

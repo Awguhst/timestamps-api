@@ -45,9 +45,12 @@ def claude_json(payload, *, model=DEFAULT_MODEL, stop_reason="end_turn", input_t
         content=content)
 
 
-def answer(line=2, *, title="Шоу", keywords=("реалити", "игра"), **extra):
-    """What Claude answers: the show starts on ``line`` (None: not within the analysed part)."""
-    return claude_json({"program_first_line": line, "title": title, "keywords": list(keywords)}, **extra)
+def answer(line=2, *, status=None, title="Шоу", keywords=("реалити", "игра"), **extra):
+    """What Claude answers: the show starts on ``line``, or ``status`` says why there is no line
+    (``already_running`` or ``not_started``)."""
+    status = status or ("starts_here" if line is not None else "not_started")
+    return claude_json({"status": status, "program_first_line": line if status == "starts_here" else None,
+                        "title": title, "keywords": list(keywords)}, **extra)
 
 
 def api_error(cls, status: int):

@@ -156,12 +156,12 @@
 <main>
   <section class="card" aria-labelledby="title">
     <h1 id="title">Find where the programme starts</h1>
-    <p class="lead">Upload a recording of a TV broadcast. The first <span id="step">15</span> minutes are transcribed with ElevenLabs and read by Claude, which finds the exact moment the show begins after the adverts, promos or news, and names it. If the show has not started yet, the next <span id="step-2">15</span> minutes are added, up to <span id="minutes">30</span>.</p>
+    <p class="lead">Upload a recording of a TV broadcast made around the announced start of the show: the middle of the recording is taken as that moment. The <span id="step">15</span> minutes after it are transcribed with ElevenLabs and read by Claude, which finds the exact moment the show begins after the adverts, promos or news, and names it. If the show is already running there or has not started, the <span id="step-2">15</span> minutes before are added, up to <span id="minutes">30</span> in total.</p>
     <form id="form">
       <label class="drop" id="drop">
         <input id="file" type="file" accept="audio/*,video/*,.mkv,.mov,.m4a,.opus,.amr,.3gp,.caf,.ts">
         <span class="drop-title" id="drop-title">Choose a recording or drop it here</span>
-        <span class="drop-hint" id="drop-hint">Video or audio · up to <span id="max-mb">2048</span> MB · only the first <span id="minutes-2">30</span> minutes are analysed</span>
+        <span class="drop-hint" id="drop-hint">Video or audio · up to <span id="max-mb">2048</span> MB · at most <span id="minutes-2">30</span> minutes around the announced start are analysed</span>
       </label>
       <div class="row">
         <label class="key" id="key-row" hidden>API key <input id="key" type="password" autocomplete="off" spellcheck="false"></label>
@@ -368,11 +368,12 @@ function handleEvent(event, file) {
   if (event.event === "progress") {
     let label = STAGES[event.stage] || event.stage;
     if (event.stage === "transcribing" && event.to_seconds != null) {
-      label = event.pass > 1
-        ? `No show in the first ${fmtTime(event.from_seconds)} · transcribing ${fmtTime(event.from_seconds)} to ${fmtTime(event.to_seconds)}`
-        : `Transcribing the first ${fmtTime(event.to_seconds)}`;
-    } else if (event.stage === "detecting" && event.pass > 1) {
-      label = `Claude is reading the first ${fmtTime(event.analyzed_seconds)} (pass ${event.pass})`;
+      const span = `${fmtClock(event.from_seconds)} to ${fmtClock(event.to_seconds)}`;
+      label = event.direction === "before"
+        ? `Start not after the announced time · transcribing the part before it (${span})`
+        : `Transcribing from the announced start (${span})`;
+    } else if (event.stage === "detecting" && event.to_seconds != null) {
+      label = `Claude is reading ${fmtClock(event.from_seconds)} to ${fmtClock(event.to_seconds)}${event.pass > 1 ? ` (pass ${event.pass})` : ""}`;
     }
     $("stage").textContent = `${label}…`;
     setBar(STAGE_BAR[event.stage] || 40, ["transcribing", "detecting", "queued"].includes(event.stage));
@@ -389,7 +390,13 @@ function render(result, file) {
   const start = result.program_start;
   const stamp = $("stamp");
   stamp.classList.toggle("none", !start.found);
-  stamp.textContent = start.found ? start.timestamp : `Not within the first ${fmtTime(result.analyzed_seconds)}`;
+  const span = `${fmtClock(result.analyzed_from_seconds)} to ${fmtClock(result.analyzed_to_seconds)}`;
+  const NOT_FOUND = {
+    already_running: `Already running at ${fmtClock(result.analyzed_from_seconds)}: the show started earlier`,
+    not_started: `Not started by ${fmtClock(result.analyzed_to_seconds)}`,
+    no_speech: `No speech between ${span}`,
+  };
+  stamp.textContent = start.found ? start.timestamp : NOT_FOUND[start.status] || `Not found between ${span}`;
   const sub = $("stamp-sub");
   sub.replaceChildren();
   if (start.title) {
@@ -397,7 +404,7 @@ function render(result, file) {
     title.className = "show-title"; title.textContent = start.title;
     sub.append(title);
   } else if (result.detection.status === "complete") {
-    sub.append(document.createTextNode(start.found ? "Show name not said in the first minutes" : "No show begins in the analysed part"));
+    sub.append(document.createTextNode(start.found ? "Show name not said in the analysed part" : `Analysed ${span}`));
   }
   for (const word of start.keywords || []) {
     const pill = document.createElement("span");
@@ -406,9 +413,8 @@ function render(result, file) {
   }
   const timing = result.cached ? "reused from an earlier upload" : `processed in ${(result.timings_ms.total / 1000).toFixed(1)} s`;
   const passes = `${result.passes} ${result.passes === 1 ? "pass" : "passes"}`;
-  const analysed = (result.duration_seconds && result.duration_seconds > result.analyzed_seconds + 1
-    ? `${fmtTime(result.analyzed_seconds)} analysed of ${fmtTime(result.duration_seconds)}` : `${fmtTime(result.analyzed_seconds)} analysed`)
-    + ` in ${passes}`;
+  const analysed = `${fmtTime(result.analyzed_seconds)} analysed (${span}) of ${fmtTime(result.duration_seconds)} in ${passes}`
+    + ` · announced start at ${fmtClock(result.anchor_seconds)}`;
   const cost = result.cost;
   const spent = cost ? ` · ${cost.request.usd ? `cost ${fmtUsd(cost.request.usd)}` : "no new cost"}`
                        + ` · ${fmtUsd(cost.media.usd)} for this file so far` : "";

@@ -40,13 +40,15 @@ show itself begins.
 curl -X POST "$BASE_URL/v1/program-start" -H "X-API-Key: $API_KEY" -F "file=@recording.mp4"
 ```
 
-**Only the first minutes are analysed, step by step.** The first `ANALYSIS_STEP_MINUTES` (15) of audio
-are extracted, transcribed with ElevenLabs Scribe v2 and read by Claude, which names the transcript
-line where the show begins. Only if the show has not started yet is the next step transcribed and the
-whole transcript read again, up to `ANALYSIS_MINUTES` (30). The server then places the boundary at the
-silence measured in the audio between the last words before and the first words of the show, so the
-timestamp is exact rather than rounded to a sentence. Nothing beyond the analysed part is ever
-decoded, uploaded or billed.
+**Analysed around the announced start, step by step.** The recordings are made around the time the
+show was announced: by default that moment is the middle of the recording (`?anchor=<seconds>`
+overrides it). The `ANALYSIS_STEP_MINUTES` (15) of audio after it are extracted, transcribed with
+ElevenLabs Scribe v2 and read by Claude, which names the transcript line where the show begins. Only
+if the show is already under way there, or has not started, is the step before the anchor transcribed
+too and the whole transcript read again, within `ANALYSIS_MINUTES` (30) in total. The server then
+places the boundary at the silence measured in the audio between the last words before and the first
+words of the show, so the timestamp is exact rather than rounded to a sentence. Nothing beyond the
+analysed parts is ever uploaded or billed.
 
 **Any device, any format.** Send `multipart/form-data` with a `file` field, or the raw bytes as the
 request body. Containers and codecs are detected from the content (MP4, MOV, MKV, WebM, AVI, MP3,
@@ -90,19 +92,24 @@ UPLOAD_BODY = {"requestBody": {"required": True, "content": {
 NDJSON_EXAMPLE = "\n".join(json.dumps(line, ensure_ascii=False) for line in (
     {"event": "accepted", "id": "9f2c…", "filename": "recording.mp4", "size_bytes": 1482110330},
     {"event": "progress", "stage": "extracting", "elapsed_seconds": 0.4},
-    {"event": "progress", "stage": "transcribing", "pass": 1, "from_seconds": 0, "to_seconds": 900.0,
-     "analyzed_seconds": 900.0, "elapsed_seconds": 3.1},
-    {"event": "progress", "stage": "detecting", "pass": 1, "analyzed_seconds": 900.0, "elapsed_seconds": 41.0},
-    {"event": "result", "result": {"id": "9f2c…", "analyzed_seconds": 900.0, "passes": 1,
-                                   "program_start": {"found": True, "seconds": 77.27, "timestamp": "00:01:17.270",
-                                                     "title": "Игри на волята",
+    {"event": "progress", "stage": "transcribing", "pass": 1, "from_seconds": 1200.0, "to_seconds": 2100.0,
+     "direction": "after", "anchor_seconds": 1200.0, "elapsed_seconds": 3.1},
+    {"event": "progress", "stage": "detecting", "pass": 1, "from_seconds": 1200.0, "to_seconds": 2100.0,
+     "elapsed_seconds": 41.0},
+    {"event": "result", "result": {"id": "9f2c…", "anchor_seconds": 1200.0, "analyzed_seconds": 900.0, "passes": 1,
+                                   "program_start": {"found": True, "status": "found", "seconds": 1277.27,
+                                                     "timestamp": "00:21:17.270", "title": "Игри на волята",
                                                      "keywords": ["реалити", "оцеляване", "Арена", "Павел Николов"]}}},
 ))
 
 
 # ----- response models ---------------------------------------------------------
 class ProgramStart(BaseModel):
-    found: bool = Field(description="False when the show does not begin within the analysed part.")
+    found: bool = Field(description="True when the show begins within the analysed part.")
+    status: Literal["found", "already_running", "not_started", "no_speech"] = Field(
+        description="`found`: the start is in the analysed part. `already_running`: the show was already under way "
+                    "at `analyzed_from_seconds`, so it started earlier. `not_started`: no show begins by "
+                    "`analyzed_to_seconds`. `no_speech`: nothing to read.")
     seconds: float | None = Field(description="When the show starts, in seconds from the start of the recording: "
                                               "the middle of the longest silence measured between the last words "
                                               "before it and its first line (0 when the recording opens with it).",
@@ -147,10 +154,14 @@ class AnalysisResult(BaseModel):
                                         "everything came from the cache and nothing was spent.")
     filename: str
     media_type: Literal["audio", "video"]
-    duration_seconds: float | None = Field(description="The recording's length as its container declares it "
-                                                       "(at least the analysed length).")
-    analyzed_seconds: float = Field(description="How much of the recording was transcribed and read: one step "
-                                                "when the show starts in it, more only when needed.")
+    duration_seconds: float | None = Field(description="The recording's real length, measured by decoding its audio.")
+    anchor_seconds: float = Field(description="When the show was announced to start: the middle of the recording, "
+                                              "or the `anchor` given with the request.")
+    analyzed_from_seconds: float | None = Field(description="Start of the analysed part of the recording.")
+    analyzed_to_seconds: float | None = Field(description="End of the analysed part of the recording.")
+    analyzed_seconds: float = Field(description="How much of the recording was transcribed and read: the step after "
+                                                "the anchor when the show starts in it, the step before it too "
+                                                "when needed.")
     analysis_limit_seconds: int = Field(description="The most that is ever analysed (`ANALYSIS_MINUTES`).")
     analysis_step_seconds: int = Field(description="The length of one transcription step (`ANALYSIS_STEP_MINUTES`).")
     passes: int = Field(description="How many steps were transcribed and read.")
@@ -168,7 +179,8 @@ class Processing(BaseModel):
     id: str
     status: Literal["processing"]
     stage: str = Field(description="queued, probing, extracting, transcribing or detecting; the last two carry "
-                                   "`pass` and `analyzed_seconds`")
+                                   "`pass`, `from_seconds` and `to_seconds` (transcribing also `direction`: "
+                                   "`after` or `before` the anchor)")
     elapsed_seconds: float
 
 
@@ -338,12 +350,17 @@ def create_app(settings: Settings | None = None, *, transcriber=None, detector=N
         request: Request,
         stream: bool = Query(False, description="Stream NDJSON progress events, ending with a `result` "
                                                 "or `error` event. Recommended for uploads over ~100 MB."),
+        anchor: float | None = Query(None, ge=0, description="When the show was announced to start, in seconds "
+                                                             "from the start of the recording. Default: the middle "
+                                                             "of the recording."),
     ):
-        """Transcribes the first minutes of the recording, step by step, and asks Claude where the show begins.
+        """Transcribes the recording around the announced start, step by step, and asks Claude where the show begins.
 
-        The result's `program_start` carries the moment in seconds and as `HH:MM:SS.mmm`, the show's
-        name and a few keywords. `found` is false when the show does not begin within the analysed
-        part (`analysis_limit_seconds`). `analyzed_seconds` and `passes` say how much was needed.
+        The 15 minutes after the anchor come first; the 15 minutes before it are added only when the
+        show is already under way there or has not started. The result's `program_start` carries the
+        moment in seconds and as `HH:MM:SS.mmm`, the show's name and a few keywords; when `found` is
+        false, `status` says whether the show was already running at `analyzed_from_seconds` or had
+        not started by `analyzed_to_seconds`. `analyzed_seconds` and `passes` say how much was needed.
 
         If Claude fails, the request answers 502; the paid transcription is kept, so uploading the
         same file again only repeats the Claude request.
@@ -358,7 +375,7 @@ def create_app(settings: Settings | None = None, *, transcriber=None, detector=N
         except BaseException:
             shutil.rmtree(directory, ignore_errors=True)
             raise
-        job = service.submit(upload)
+        job = service.submit(upload, anchor)
         if stream:
             return StreamingResponse(_events(job, upload), media_type="application/x-ndjson",
                                      headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

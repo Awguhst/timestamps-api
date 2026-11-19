@@ -65,7 +65,7 @@ class Settings:
     api_keys: tuple[str, ...] = field(default=(), repr=False)
     data_dir: Path = ROOT / "data"
     analysis_minutes: int = 30              # at most this much of every recording is transcribed and analysed
-    analysis_step_minutes: int = 15         # transcribed in steps of this length; the next step only if the show has not started
+    analysis_step_minutes: int = 15         # first this much after the announced start; then this much before it if needed
     transcription_language: str = "bul"     # ISO 639-3 code for Scribe, or "auto"
     anthropic_model: str = DEFAULT_MODEL    # must be in the price list (costs.py)
     anthropic_effort: str = DEFAULT_EFFORT  # how much Claude may think: low is cheapest, high most thorough

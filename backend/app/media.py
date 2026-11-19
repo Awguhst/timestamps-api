@@ -86,6 +86,30 @@ def probe(path: str | Path) -> MediaInfo:
     return MediaInfo("video" if video else "audio", duration, True, str(fmt.get("format_name", "")))
 
 
+_OUT_TIME = re.compile(r"^out_time_(?:us|ms)=(\d+)", re.M)
+
+
+def measure_duration(source: str | Path) -> float:
+    """The real length of the first audio track in seconds, found by decoding it.
+
+    Containers may omit the duration (MediaRecorder WebM) or only estimate it
+    (VBR MP3 without a Xing header, ADTS AAC), and the middle of the recording
+    has to be exact, so the track is decoded to nowhere and the last position
+    FFmpeg reports is taken. Audio-only decoding runs at hundreds of times real
+    time, so this costs a few seconds per hour of recording.
+    """
+    result = _run([_binary("ffmpeg"), "-hide_banner", "-nostdin", "-v", "error", *SAFE_INPUT,
+                   "-i", str(Path(source).resolve()), "-map", "0:a:0", "-vn", "-sn", "-dn",
+                   "-progress", "pipe:1", "-f", "null", "-"], timeout=1800)
+    positions = _OUT_TIME.findall(result.stdout)
+    if result.returncode or not positions:
+        raise MediaError("The audio track could not be decoded. " + result.stderr[-400:].strip(), status=422)
+    duration = int(positions[-1]) / 1_000_000   # both out_time_us and the older out_time_ms are microseconds
+    if duration <= 0:
+        raise MediaError("The audio track is empty.", status=422)
+    return duration
+
+
 def extract_audio(source: str | Path, target: str | Path, max_seconds: float | None = None,
                   start_seconds: float = 0.0) -> float:
     """Write 16 kHz mono MP3 (~29 MB per hour) for transcription; return its real duration.

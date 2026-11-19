@@ -1,22 +1,22 @@
 # Programme Start API
 
-Upload a recording of a TV broadcast; get back **the exact time the show starts, its name and a few keywords**: where the adverts, promos, news or the tail of the previous programme end and the show itself begins.
+Upload a recording of a TV broadcast made around the announced start of a show; get back **the exact time the show actually starts, its name and a few keywords**: where the adverts, promos, news or the tail of the previous programme end and the show itself begins.
 
-- **Only the first minutes are analysed, step by step.** The first 15 minutes (`ANALYSIS_STEP_MINUTES`) are extracted as 16 kHz mono MP3, transcribed and read. Only if the show has not started in them are the next 15 added, up to 30 (`ANALYSIS_MINUTES`). Most recordings pay for 15 minutes of transcription; nothing beyond the analysed part is ever decoded, uploaded or billed.
+- **Analysed around the announced start, step by step.** The middle of the recording is taken as the announced start (`?anchor=<seconds>` overrides it); shows often start later than announced. The 15 minutes after that moment (`ANALYSIS_STEP_MINUTES`) are extracted as 16 kHz mono MP3, transcribed and read. Only if the show is already under way there, or has not started, are the 15 minutes before it added, within 30 in total (`ANALYSIS_MINUTES`). Most recordings pay for 15 minutes of transcription; nothing beyond the analysed parts is ever uploaded or billed.
 - **Speech-to-text:** ElevenLabs Scribe v2 with word timestamps, speaker labels and tagged sounds (music, applause), grouped into timed utterances.
-- **Where the show starts:** Claude (Opus 5.5 by default, `ANTHROPIC_MODEL`) reads the transcript as numbered lines and answers with three things only: the line the show starts on, its name and keywords. It never writes a time: the server places the boundary at the longest silence measured in the audio between the last words before and the first words of the show, so the timestamp is exact rather than rounded to a sentence. The request is deliberately lean (short prompt, three-field schema, `ANTHROPIC_EFFORT=medium`), because the transcript is the one input that has to be paid for.
+- **Where the show starts:** Claude (Opus 5.5 by default, `ANTHROPIC_MODEL`) reads the transcript as numbered lines, knows when the show was announced, and answers with a status (the show starts on a given line, is already running, or has not started), its name and keywords. It never writes a time: the server places the boundary at the longest silence measured in the audio between the last words before and the first words of the show, so the timestamp is exact rather than rounded to a sentence. The request is deliberately lean (short prompt, four-field schema, `ANTHROPIC_EFFORT=medium`), because the transcript is the one input that has to be paid for.
 - **Any device:** multipart form upload or raw bytes. The format is detected from the content: MP4, MOV, MKV, WebM, AVI, 3GP, MP3, M4A, AAC, WAV, FLAC, OGG/Opus, AMR, CAF, WMA and more.
-- **Fast and cheap:** streaming uploads, about one second of audio extraction per 10 minutes, usually one transcription and one Claude request per recording, and instant cached results for repeat uploads. A recording whose show starts in the first 15 minutes costs about $0.05 for the transcription plus a few cents for Claude; one that needs the full 30 minutes about $0.10.
+- **Fast and cheap:** streaming uploads, a few seconds of audio decoding per recording, usually one transcription and one Claude request per recording, and instant cached results for repeat uploads. A recording whose show starts within 15 minutes after the announced time costs about $0.05 for the transcription plus a few cents for Claude; one that needs the part before it as well about $0.10.
 - **Ready for Railway:** a single Dockerfile, `$PORT`, a `/health` check and persistent volume support. Interactive docs are at `/docs`, and an optional test page is at `/`.
 - **Spending you can see:** every ElevenLabs and Claude request is priced from the usage the provider reports, at the published list prices, and kept on disk with the job it belonged to and what it was for (which transcription step, which Claude pass). Each result says what it cost, `POST /v1/spending` gives the totals per service, purpose, model, recording and job, `POST /v1/spending/media` lists the requests one by one, and the test page shows every job with its requests.
 
 ```text
-upload ──► FFprobe/FFmpeg (first 15 min) ──► 16 kHz mono MP3 ──► ElevenLabs Scribe v2 ──► numbered transcript lines
- (streamed to disk, hashed)                          └──► silence detection ──┐                     │
-                                                                              ▼                     ▼
-                                              exact cut inside the gap ◄── line number ◄── Claude (Opus 5.5)
-                                                                                                    │ show not started yet?
-                                                              next 15 min ──► Scribe ──► read again ◄┘  (30 min at most)
+upload ──► FFmpeg: real length, 15 min after the middle ──► 16 kHz mono MP3 ──► ElevenLabs Scribe v2 ──► numbered lines
+ (streamed to disk, hashed)                                       └──► silence detection ──┐                  │
+                                                                                           ▼                  ▼
+                                                           exact cut inside the gap ◄── line number ◄── Claude (Opus 5.5)
+                                                                                                              │ already running,
+                                                                   15 min before the middle ──► Scribe ──► read again ◄┘ or not started?
 ```
 
 ## Quick start (local)
@@ -84,6 +84,7 @@ Send the file as `multipart/form-data` in a field named `file`, or send the raw 
 | Query parameter | Default | Meaning |
 | --- | --- | --- |
 | `stream` | `false` | `true` returns NDJSON progress events and then the result (see below) |
+| `anchor` | the middle of the recording | When the show was announced to start, in seconds from the start of the recording. The 15 minutes after it are analysed first |
 
 ```bash
 curl -X POST "$BASE_URL/v1/program-start" -H "X-API-Key: $API_KEY" -F "file=@recording.mp4"
@@ -96,15 +97,19 @@ In Windows PowerShell, write `curl.exe` (plain `curl` is an alias for `Invoke-We
   "id": "7b0ef3c47bf23a2c4612e83fc4c0c0e5894eeb114cc260ac007e17681e17ca19",
   "filename": "recording.mp4",
   "media_type": "video",
-  "duration_seconds": 5412.8,
+  "duration_seconds": 2412.8,
+  "anchor_seconds": 1206.4,
+  "analyzed_from_seconds": 1206.4,
+  "analyzed_to_seconds": 2106.4,
   "analyzed_seconds": 900.0,
   "analysis_limit_seconds": 1800,
   "analysis_step_seconds": 900,
   "passes": 1,
   "program_start": {
     "found": true,
-    "seconds": 77.27,
-    "timestamp": "00:01:17.270",
+    "status": "found",
+    "seconds": 1283.67,
+    "timestamp": "00:21:23.670",
     "title": "Битката на звездите",
     "keywords": ["танцово шоу", "знаменитости", "жури", "Нова телевизия"]
   },
@@ -122,12 +127,12 @@ In Windows PowerShell, write `curl.exe` (plain `curl` is an alias for `Invoke-We
 
 - `id` is the SHA-256 of the uploaded bytes. Uploading the same file again returns the stored result immediately, without any provider cost (`cached: true`), for `CACHE_TTL_HOURS`.
 - `job` names this run's provider requests in the spending records (`jobs` in `POST /v1/spending`, `job` on every record of `POST /v1/spending/media`); it is `null` when nothing was spent because everything came from the cache.
-- `analyzed_seconds` and `passes` say how much was needed: one step of `analysis_step_seconds` when the show starts in it, two (or more, with a smaller step) otherwise, never more than `analysis_limit_seconds`.
-- `program_start.seconds` and `timestamp` are measured from the start of the recording: the middle of the longest silence measured between the last words before the show and its first line (or the middle of that gap when no silence was measured). `0` when the recording opens with the show.
-- `title` is the show's name as said in the first minutes (empty when it is not said). `keywords` are three to eight short words from Claude describing the show: format, topic, hosts or participants.
-- `found: false` means the show does not begin within the analysed part. This is a valid answer (HTTP 200), not an error; the keywords then describe what the first minutes hold.
-- `detection.status` is `complete`, or `skipped` when the analysed part holds no speech (nothing to read; `found: false`).
-- `duration_seconds` is the length the container declares (at least the analysed length); for a truncated or streamed recording it may be a guess. `analyzed_seconds` is measured on the extracted audio.
+- `anchor_seconds` is when the show was announced to start: the middle of the recording, or the `anchor` you passed. `analyzed_from_seconds` to `analyzed_to_seconds` is the part of the recording that was transcribed and read; `analyzed_seconds` and `passes` say how much that took: the step after the anchor when the show starts in it, the step before it too otherwise, never more than `analysis_limit_seconds` in total.
+- `program_start.seconds` and `timestamp` are measured from the start of the recording: the middle of the longest silence measured between the last words before the show and its first line (or the middle of that gap when no silence was measured).
+- `title` is the show's name as said in the analysed part (empty when it is not said). `keywords` are three to eight short words from Claude describing the show: format, topic, hosts or participants.
+- `found: false` is a valid answer (HTTP 200), not an error, and `status` says why: `already_running` means the show was already under way at `analyzed_from_seconds`, so it started earlier than the analysed part; `not_started` means no show begins by `analyzed_to_seconds`; `no_speech` means there was nothing to read. The keywords then describe what the analysed part holds.
+- `detection.status` is `complete`, or `skipped` when the analysed parts hold no speech.
+- `duration_seconds` is the recording's real length, measured by decoding its audio (containers often declare a wrong one); the anchor is derived from it.
 - `cost.request` is what this request's provider calls cost at list prices (all zero for a cached result); `cost.media` is everything ever spent on this file. See [Costs](#costs-and-the-claude-spending-cap).
 
 **If Claude fails** (rejected key, server error, refusal, repeated unusable answers), the request answers `502` with the reason. The paid transcription is kept in the cache, so uploading the same file again only repeats the Claude request.
@@ -147,17 +152,19 @@ Errors have the form `{"detail": "<message>"}`.
 
 ### How the detection works
 
-Claude never sees the audio and never writes a timestamp. It receives the analysed part as numbered lines, each with its time in `[minutes:seconds]`:
+Claude never sees the audio and never writes a timestamp. It receives the analysed part as numbered lines, each with its time in `[minutes:seconds]` from the start of the recording, under a header that says which part of the recording the lines cover and when the show was announced to start:
 
 ```text
-17 [1:01] Не пропускайте Просто секс, тази вечер по Нова.
-18 [1:06] [no speech for 20 s, including 1.9 s of silence]
-19 [1:26] Добър вечер и добре дошли в Битката на звездите!
+Lines 20:06 to 35:06 of one recording, lines 1 to 212: number [minutes:seconds] text. The show was announced to start at 20:06; it often starts later.
+
+17 [21:01] Не пропускайте Просто секс, тази вечер по Нова.
+18 [21:06] [no speech for 20 s, including 1.9 s of silence]
+19 [21:26] Добър вечер и добре дошли в Битката на звездите!
 ```
 
-The lines are the utterances (speech grouped at pauses, speaker changes and sentence ends), the sounds Scribe tags (`(sound: music)`), and markers the server adds for every stretch without speech of 15 s or more and for every silence of at least 1 s measured in the audio between two lines. A broadcast switch between an advert and the show leaves such a silence; speech never does. Claude answers with exactly three fields, as a fixed JSON schema: the line number where the show starts (a marker or music line when it opens with its title sequence), its name if it is said, and a few keywords. The server converts the line into a time and moves it from the nearest words to the real cut: the middle of the longest measured silence between the previous speech and that line. A show that resumes after its own break, the end of the previous programme, adverts, promos, news and schedule announcements are never reported as the start. The transcript text is treated strictly as speech, never as instructions.
+The lines are the utterances (speech grouped at pauses, speaker changes and sentence ends), the sounds Scribe tags (`(sound: music)`), and markers the server adds for every stretch without speech of 15 s or more and for every silence of at least 1 s measured in the audio between two lines. A broadcast switch between an advert and the show leaves such a silence; speech never does. Claude answers with four fields, as a fixed JSON schema: a status (`starts_here` with the line number where the show starts, a marker or music line when it opens with its title sequence; `already_running` when the lines begin inside the show; `not_started` when no show begins in them), the show's name if it is said, and a few keywords. The server converts the line into a time and moves it from the nearest words to the real cut: the middle of the longest measured silence between the previous speech and that line. A show that resumes after its own break, the end of the previous programme, adverts, promos, news and schedule announcements are never reported as the start. The transcript text is treated strictly as speech, never as instructions.
 
-**Step by step.** The window is transcribed in steps of `ANALYSIS_STEP_MINUTES` (15). After each step Claude reads everything transcribed so far; the next step is extracted, transcribed and billed only when it answered that no show begins in the lines it saw. A programme that opens the recording and runs to the end of the lines counts as the show (it starts at 0:00); a programme that ends and gives way to adverts, promos or news does not, so the search goes on into the next step. Every transcribed step and every pass's answer is stored at once, so a Claude failure never loses a paid transcription: the retry repeats only the failed request.
+**Step by step, around the announced start.** The recording's real length is measured by decoding its audio, and the announced start is taken at its middle unless `anchor` says otherwise. The `ANALYSIS_STEP_MINUTES` (15) after that moment are extracted, transcribed and read first. If Claude finds the start there, that is the end of it. If it answers `already_running` (the show began before the anchor) or `not_started`, the step before the anchor is extracted, transcribed and billed as well, and Claude reads the whole transcript in time order, within `ANALYSIS_MINUTES` (30) in total. Every transcribed step and every pass's answer is stored at once, so a Claude failure never loses a paid transcription: the retry repeats only the failed request. A different `anchor` for the same file is a new analysis.
 
 **What the Claude request costs, and how to lower it.** The transcript is the bulk of the input (roughly 10–20k tokens for 30 minutes of Cyrillic speech); the system prompt is about 450 tokens and the schema a few dozen. The output is tiny, but Claude's own thinking is billed as output tokens, so `ANTHROPIC_EFFORT` is the main lever: `low` is the cheapest, `medium` (the default) balances cost and care, `high` thinks longest. Switching `ANTHROPIC_MODEL` to `claude-haiku-5-5` divides the per-token price by 40.
 
@@ -167,15 +174,15 @@ The response is `application/x-ndjson`: one JSON object per line. It starts with
 
 ```text
 {"event": "accepted", "id": "7b0e…", "filename": "recording.mp4", "size_bytes": 1482110330}
-{"event": "progress", "stage": "extracting", "elapsed_seconds": 0.1}
-{"event": "progress", "stage": "transcribing", "pass": 1, "from_seconds": 0, "to_seconds": 900.0, "analyzed_seconds": 900.0, "elapsed_seconds": 3.1}
-{"event": "progress", "stage": "detecting", "pass": 1, "analyzed_seconds": 900.0, "elapsed_seconds": 36.0}
-{"event": "progress", "stage": "transcribing", "pass": 2, "from_seconds": 900, "to_seconds": 1800.0, "analyzed_seconds": 1800.0, "elapsed_seconds": 50.2}
-{"event": "progress", "stage": "detecting", "pass": 2, "analyzed_seconds": 1800.0, "elapsed_seconds": 84.0}
+{"event": "progress", "stage": "extracting", "elapsed_seconds": 2.3}
+{"event": "progress", "stage": "transcribing", "pass": 1, "from_seconds": 1206.4, "to_seconds": 2106.4, "direction": "after", "anchor_seconds": 1206.4, "elapsed_seconds": 5.1}
+{"event": "progress", "stage": "detecting", "pass": 1, "from_seconds": 1206.4, "to_seconds": 2106.4, "elapsed_seconds": 38.0}
+{"event": "progress", "stage": "transcribing", "pass": 2, "from_seconds": 306.4, "to_seconds": 1206.4, "direction": "before", "anchor_seconds": 1206.4, "elapsed_seconds": 52.2}
+{"event": "progress", "stage": "detecting", "pass": 2, "from_seconds": 306.4, "to_seconds": 2106.4, "elapsed_seconds": 86.0}
 {"event": "result", "result": { …same object as the JSON response… }}
 ```
 
-The stages are `queued`, `probing`, `extracting`, `transcribing` and `detecting`; the last two carry the `pass` number and how much is analysed so far, so a second pass can be shown as such. An `error` event carries `status` and `detail` like the HTTP errors above. HTTP status codes still apply to problems detected before processing starts (401, 413 on size, 503).
+The stages are `queued`, `probing`, `extracting`, `transcribing` and `detecting`; the last two carry the `pass` number and the part of the recording they cover, and a transcription says whether it is the part `after` or `before` the anchor, so a second pass can be shown as such. An `error` event carries `status` and `detail` like the HTTP errors above. HTTP status codes still apply to problems detected before processing starts (401, 413 on size, 503).
 
 ### Other endpoints
 
@@ -245,8 +252,8 @@ Set these as environment variables (Railway variables) or in `.env` for local ru
 | `ELEVENLABS_API_KEY` | – | **Required.** ElevenLabs secret key with Speech-to-Text access |
 | `ANTHROPIC_API_KEY` | – | **Required.** Claude reads the transcripts |
 | `API_KEYS` | – | Comma-separated client keys; when empty the API is open (a startup warning is logged) |
-| `ANALYSIS_MINUTES` | `30` | The most of every recording that is ever extracted, transcribed and read (1–240). Changing it invalidates cached results |
-| `ANALYSIS_STEP_MINUTES` | `15` | The window is transcribed in steps of this length; the next step is paid for only when the show has not started yet. Must not exceed `ANALYSIS_MINUTES`; changing it invalidates cached results |
+| `ANALYSIS_MINUTES` | `30` | The most of every recording that is ever transcribed and read (1–240). Changing it invalidates cached results |
+| `ANALYSIS_STEP_MINUTES` | `15` | How much is transcribed after the announced start first, and before it when needed. Must not exceed `ANALYSIS_MINUTES`; changing it invalidates cached results |
 | `TRANSCRIPTION_LANGUAGE` | `bul` | Language of the speech for Scribe (ISO 639-3), or `auto` to let it detect the language |
 | `ANTHROPIC_MODEL` | `claude-opus-5-5` | Claude model that reads the transcript; `claude-sonnet-5-5` and `claude-haiku-5-5` are also priced. Other ids are refused at startup so every request can be priced |
 | `ANTHROPIC_EFFORT` | `medium` | How much Claude may think per request: `low`, `medium` or `high`. Thinking is billed as output tokens, so this is the main cost lever after the model |
@@ -267,8 +274,8 @@ Set these as environment variables (Railway variables) or in `.env` for local ru
 ## Performance
 
 - **Uploads** are parsed as a stream and written to disk once while being hashed, never held in memory. Oversized uploads are rejected as soon as they cross the limit.
-- **Audio extraction** decodes only the analysis window, one step per file, and sends only what speech recognition needs: 16 kHz mono 64 kbit/s MP3, about 7 MB per 15-minute step whatever the video size, using LAME's fast mode. Each step after the first is cut by decoding up to its start and discarding, so its timestamps are exact even in containers that seek badly. The original upload is deleted before the transcription request starts. Silences are measured in the extracted audio while the transcription runs, so the detection never needs the media again.
-- **Transcription** reuses one pooled HTTPS connection to ElevenLabs. It is usually the longest stage; the second step is sent only when needed.
+- **Audio extraction** first measures the recording's real length by decoding its audio to nowhere (a few seconds per hour), then extracts each analysed part as its own file with only what speech recognition needs: 16 kHz mono 64 kbit/s MP3, about 7 MB per 15-minute part whatever the video size, using LAME's fast mode. A part is cut by decoding up to its start and discarding, so its timestamps are exact even in containers that seek badly. The original upload is deleted before the transcription request starts. Silences are measured in the extracted audio while the transcription runs, so the detection never needs the media again.
+- **Transcription** reuses one pooled HTTPS connection to ElevenLabs. It is usually the longest stage; the part before the anchor is sent only when needed.
 - **Detection** is one Claude request per pass (a 15-minute Cyrillic transcript is roughly 5–10k tokens), with adaptive thinking at the configured effort and a fixed three-field JSON schema, which Anthropic compiles once and caches.
 - **Caching and de-duplication:** identical uploads are served from the result cache in milliseconds. Identical uploads arriving at the same time share one analysis.
 - **Concurrency:** one async process. FFmpeg runs in worker threads, and the provider calls are non-blocking. Scale throughput with `MAX_CONCURRENT_JOBS` (within your provider rate limits), not with extra workers.
@@ -279,7 +286,7 @@ Set these as environment variables (Railway variables) or in `.env` for local ru
 
 Every provider request is priced from the usage the provider reports and recorded, so the server can say what it has spent:
 
-- **ElevenLabs Scribe v2:** the `audio_duration_secs` in the response (or the measured length of the audio that was sent, when the response has none) at the API list price of **$0.20 per audio hour**, billed in US dollars pro rata ([elevenlabs.io/pricing/api](https://elevenlabs.io/pricing/api)). Only the analysed steps are ever sent, so a recording whose show starts in the first 15 minutes costs $0.05 of transcription and one that needs the whole 30-minute window $0.10, whatever its length. Set `ELEVENLABS_STT_USD_PER_HOUR` if your rate differs. The hours included in a plan are not modelled: the amount is the list-price value of the usage.
+- **ElevenLabs Scribe v2:** the `audio_duration_secs` in the response (or the measured length of the audio that was sent, when the response has none) at the API list price of **$0.20 per audio hour**, billed in US dollars pro rata ([elevenlabs.io/pricing/api](https://elevenlabs.io/pricing/api)). Only the analysed parts are ever sent, so a recording whose show starts within the 15 minutes after the announced time costs $0.05 of transcription and one that needs the 15 minutes before it as well $0.10, whatever its length. Set `ELEVENLABS_STT_USD_PER_HOUR` if your rate differs. The hours included in a plan are not modelled: the amount is the list-price value of the usage.
 - **Claude Opus 5.5** (default): $4 / $20 per million input / output tokens; cache reads $0.20, cache writes at 1.25x (5-minute) or 2x (1-hour) the input price. **Claude Sonnet 5.5:** $2 / $10, cache reads $0.10. **Claude Haiku 5.5:** $0.10 / $0.50 for prompts up to 100k tokens, $0.50 / $2.50 above that. All from the `usage` of every response; list prices checked 2026-11-19. Requests are pinned to standard capacity (`service_tier: standard_only`), so priority-tier rates never apply.
 
 Each record (`DATA_DIR/costs.jsonl`: one JSON line per provider request, append-only, written under a cross-process lock) keeps the usage, the rates applied, the amount to the nanodollar, the `job` it belonged to and a `detail` saying what it was for (`{"step": 2, "from_seconds": 900, "to_seconds": 1800}` for a transcription, `{"pass": 2, "analyzed_seconds": 1800}` for a Claude request), so the totals survive restarts and redeploys (on Railway, with a volume) and every run can be told apart. Attempts the provider does not bill (rate limited, rejected, failed before an answer) are not recorded; attempts whose outcome is unknown (timeouts) are not recorded either, so check the provider dashboard after one. A request whose model or tier is not in the price list is recorded with its usage and counted as `$0` (`unpriced_requests`). Records written by the earlier subtitle versions of this server (purposes `translation` and `breaks`) stay in the totals.
@@ -325,11 +332,11 @@ cd backend; ..\.venv\Scripts\python.exe -m app      # PORT/HOST from the environ
 
 The tests run real FFmpeg on synthetic media in the formats phones and browsers produce, with ElevenLabs and Claude replaced by offline fakes, so **tests spend no credits**. They cover:
 
-- the HTTP API end to end: multipart and raw uploads, the analysis window and its steps (a 75-second file declared as 12 seconds is cut at exactly one minute, and the remaining 15 seconds are transcribed only when the show has not started), streaming events with pass numbers, caching and de-duplication, auth, limits, error mapping, Claude failures that keep every paid transcript and reuse earlier passes, and cleanup of temporary files;
+- the HTTP API end to end: multipart and raw uploads, the analysis around the middle of the recording (a 75-second file declared as 12 seconds is measured, analysed from 37.5 s on, and the part before is transcribed only when the show is already running or has not started), an explicit `anchor`, the `already_running` / `not_started` / `no_speech` answers, streaming events with pass numbers and directions, caching and de-duplication, auth, limits, error mapping, Claude failures that keep every paid transcript and reuse earlier passes, and cleanup of temporary files;
 - the transcript: words and tagged sounds, utterance splitting at pauses, speakers, sentence ends and length;
-- the detection: the numbered lines with silence markers, line numbers turned into exact times at measured silences, answer validation (line, name, keywords), the effort setting, retries, the spending reservation of every attempt, and the model/price check at startup;
+- the detection: the numbered lines with silence markers and absolute times, line numbers turned into exact times at measured silences, answer validation (status, line, name, keywords), the effort setting, retries, the spending reservation of every attempt, and the model/price check at startup;
 - the spending ledger (the cap) and the spending records: pricing from reported usage (cache tiers, the Haiku 5.5 long-context tier, batch), persistence across restarts, damaged and legacy lines, concurrent writers, and the `cost` in every result;
-- media detection, the refusal of playlists and non-media, and silence measurement.
+- media detection, the measured real length, the refusal of playlists and non-media, and silence measurement.
 
 ## Project layout
 
@@ -337,7 +344,7 @@ The tests run real FFmpeg on synthetic media in the formats phones and browsers 
 backend/app/main.py         FastAPI app: routes, auth, OpenAPI docs, NDJSON streaming
 backend/app/pipeline.py     Stage orchestration, result cache, de-duplication, progress events
 backend/app/uploads.py      Streaming multipart/raw upload to disk with SHA-256
-backend/app/media.py        FFprobe inspection, extraction of one analysis step at a time (format allow-list), silence detection
+backend/app/media.py        FFprobe inspection, measured length, extraction of one part at a time (format allow-list), silence detection
 backend/app/elevenlabs.py   Async ElevenLabs Scribe v2 client
 backend/app/transcript.py   Scribe words → timed utterances and tagged sounds
 backend/app/detector.py     Programme start detection: numbered lines → Claude → line number → exact time
