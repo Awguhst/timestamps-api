@@ -277,6 +277,7 @@ class MediaSpendingQuery(BaseModel):
 
 
 class MediaSpendingDetail(MediaSpending):
+    jobs: list[JobSpending] = Field(description="One entry per analysis run of this recording, most recent first.")
     records: list[dict] = Field(description="Every provider request for this recording, in order, with its "
                                             "`job`, `detail` (the transcription `step` and its seconds, or the "
                                             "Claude `pass`), usage, the rates applied and `cost_usd`.")
@@ -416,12 +417,23 @@ def create_app(settings: Settings | None = None, *, transcriber=None, detector=N
         query = query or SpendingQuery()
         return await asyncio.to_thread(costs.summary, query.since, query.until, query.media_id, query.limit)
 
+    @app.get("/v1/spending/{id}", tags=["Service"], dependencies=[auth], response_model=MediaSpendingDetail,
+             summary="What one recording cost, by its id",
+             responses={404: {"description": "No provider request was recorded for this id"}})
+    async def spending_by_id(id: str = Path(pattern=SHA256, description="The recording's `id` (SHA-256 of the file)")):
+        """Everything spent on one recording: the totals per service and purpose, one entry per job
+        (analysis run) with the steps and passes it paid for, and every provider request with its
+        step or pass, usage, rates and amount."""
+        found = await asyncio.to_thread(costs.media, id)
+        if found is None:
+            raise HTTPException(404, "No spending is recorded for this id.")
+        return found
+
     @app.post("/v1/spending/media", tags=["Service"], dependencies=[auth], response_model=MediaSpendingDetail,
-              summary="What one recording cost, request by request",
+              summary="What one recording cost (POST form of GET /v1/spending/{id})",
               responses={404: {"description": "No provider request was recorded for this id"}})
     async def media_spending(query: MediaSpendingQuery):
-        """Every provider request made for one recording (by its `id`), with the usage reported,
-        the rates applied and the resulting amount, plus the totals per service and purpose."""
+        """The same as `GET /v1/spending/{id}`, with the `id` in a JSON body."""
         found = await asyncio.to_thread(costs.media, query.id)
         if found is None:
             raise HTTPException(404, "No spending is recorded for this id.")

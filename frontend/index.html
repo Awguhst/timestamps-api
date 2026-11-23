@@ -294,6 +294,7 @@ function renderSnippet() {
     `${curl} "${api}"`,
     `${curl} -N "${api}?stream=true"`,
     `curl${key} "${location.origin}/v1/program-start/<id>"`,
+    `curl${key} "${location.origin}/v1/spending/<id>"`,
     `curl${key} -X POST "${location.origin}/v1/spending"`,
   ].join("\n\n");
 }

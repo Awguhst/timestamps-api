@@ -178,12 +178,15 @@ def test_a_claude_failure_in_the_second_pass_keeps_every_paid_transcript(build, 
         claude.handler = lambda request: answer(5)
         body = upload(client, media_files["lying_long"]).json()
         jobs = client.post("/v1/spending").json()["jobs"]
+        detail = client.get(f"/v1/spending/{body['id']}").json()
     assert len(transcriber.calls) == 2 and len(claude.calls) == 5   # 1 + 3 failed attempts + 1
     assert body["passes"] == 2 and body["program_start"]["seconds"] == pytest.approx(body["anchor_seconds"] + 1.975, abs=0.002)
     assert body["cost"]["request"]["requests"] == 1   # only the successful Claude request was paid for this time
     # The two runs are two jobs in the records: the first paid both parts and one pass, the retry one pass.
     assert [job["purpose_requests"] for job in jobs] == [{"transcription": 0, "detection": 1}, {"transcription": 2, "detection": 1}]
     assert jobs[0]["job"] == body["job"] != jobs[1]["job"]
+    # The recording's own spending page lists the same two jobs and all four paid requests.
+    assert [job["job"] for job in detail["jobs"]] == [jobs[0]["job"], jobs[1]["job"]] and detail["requests"] == 4
 
 
 def test_a_changed_analysis_window_does_not_reuse_the_old_transcript(build, media_files):
@@ -256,6 +259,8 @@ def test_api_keys_protect_everything_except_health_and_ui(build, media_files):
         assert client.get("/v1/usage", headers={"Authorization": "Bearer secret-one"}).status_code == 200
         assert client.post("/v1/spending").status_code == 401
         assert client.post("/v1/spending/media", json={"id": "0" * 64}).status_code == 401
+        assert client.get(f"/v1/spending/{'0' * 64}").status_code == 401
+        assert client.get(f"/v1/spending/{'0' * 64}", headers={"X-API-Key": "secret-two"}).status_code == 404
         assert client.post("/v1/spending", headers={"X-API-Key": "secret-two"}).status_code == 200
         assert client.post("/v1/spending/media", json={"id": "0" * 64}, headers={"X-API-Key": "secret-two"}).status_code == 404
         assert client.get("/health").json()["auth_required"] is True
@@ -507,7 +512,12 @@ def test_every_provider_request_is_priced_and_reported(build, media_files):
         assert job["audio_seconds"] == 90.0 and job["prompt_tokens"] == 500 and job["output_tokens"] == 100
         assert job["usd"] == pytest.approx(cost["request"]["usd"], abs=1e-6)
 
-        detail = client.post("/v1/spending/media", json={"id": body["id"]}).json()
+        detail = client.get(f"/v1/spending/{body['id']}").json()
+        assert detail == client.post("/v1/spending/media", json={"id": body["id"]}).json()   # the same, as a GET
+        assert detail["id"] == body["id"] and detail["usd"] == pytest.approx(cost["media"]["usd"], abs=1e-6)
+        assert [j["job"] for j in detail["jobs"]] == [body["job"]] and detail["jobs"][0]["purpose_requests"] == {"transcription": 1, "detection": 1}
+        assert client.get(f"/v1/spending/{'0' * 64}").status_code == 404
+        assert client.get("/v1/spending/nope").status_code == 422
         assert [r["purpose"] for r in detail["records"]] == ["transcription", "detection"]
         assert [r["job"] for r in detail["records"]] == [body["job"], body["job"]]
         assert detail["records"][0]["usage"] == {"audio_seconds": 90.0, "source": "audio_duration_secs"}

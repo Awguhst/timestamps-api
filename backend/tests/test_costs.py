@@ -142,6 +142,8 @@ def test_records_are_priced_stored_and_summarised_across_restarts(tmp_path):
     assert detail["usd"] == pytest.approx(0.00901) and len(detail["records"]) == 2
     assert detail["records"][1]["cost_usd"] == 0.00401 and detail["records"][1]["model"] == "claude-opus-5-5"
     assert detail["records"][1]["job"] == "job-a" and detail["records"][1]["detail"]["pass"] == 1
+    assert [j["job"] for j in detail["jobs"]] == ["job-a"] and detail["jobs"][0]["usd"] == pytest.approx(0.00901)
+    assert detail["jobs"][0]["purpose_requests"] == {"transcription": 1, "detection": 1}
     assert not any(key.startswith("_") for key in detail["records"][0])
     assert restarted.media("c" * 64) is None
 

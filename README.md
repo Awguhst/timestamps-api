@@ -190,7 +190,8 @@ The stages are `queued`, `probing`, `extracting`, `transcribing` and `detecting`
 | --- | --- |
 | `GET /v1/program-start/{id}` | The finished result for an `id` (200), `202 {"status": "processing", "stage": …}` while running, 404 if unknown/expired |
 | `POST /v1/spending` | What the provider requests have cost: totals per service, purpose, model, recording and job (one analysis run, with how many steps and passes it paid for). Optional JSON body `{"since", "until", "media_id", "limit"}` |
-| `POST /v1/spending/media` | One recording's spending, request by request, each with its job, step or pass, usage and amount; body `{"id": "<sha256>"}` (404 when nothing was recorded for it) |
+| `GET /v1/spending/{id}` | One recording's spending: totals, one entry per job that ran on it, and every provider request with its job, step or pass, usage and amount (404 when nothing was recorded for it) |
+| `POST /v1/spending/media` | The same, with the `id` in a JSON body: `{"id": "<sha256>"}` |
 | `GET /v1/usage` | Claude spending against the lifetime cap |
 | `GET /health` | Configuration and readiness (always 200 while the server is up) |
 
@@ -293,10 +294,11 @@ Each record (`DATA_DIR/costs.jsonl`: one JSON line per provider request, append-
 
 - Every result carries `cost.request` (this request's provider calls; zero when served from the cache) and `cost.media` (everything ever spent on the file).
 - `POST /v1/spending` returns the totals: `total_usd`, `services` (`elevenlabs` with the audio seconds, `anthropic` with the token counts), `purposes` (`transcription`, `detection`), `models`, `media` (per recording, most recently used first), `jobs` (per analysis run, most recent first, each with `purpose_requests`, the steps and passes it paid for, `audio_seconds`, `prompt_tokens` and `output_tokens`) and `pricing` (the rates applied). An optional JSON body narrows it: `{"since": "2026-11-01T00:00:00Z", "until": "...", "media_id": "<sha256>", "limit": 50}`. Records written before jobs were identified appear as one `legacy:<id>` job per recording.
-- `POST /v1/spending/media` with `{"id": "<sha256>"}` lists every provider request behind one recording, with its job, step or pass, usage, rates and amount.
+- `GET /v1/spending/{id}` (or `POST /v1/spending/media` with `{"id": "<sha256>"}`) is one recording's own spending page: its totals, one entry per job that ran on it, and every provider request behind it with its job, step or pass, usage, rates and amount.
 
 ```bash
 curl -X POST "$BASE_URL/v1/spending" -H "X-API-Key: $API_KEY" -H "Content-Type: application/json" -d '{"limit": 20}'
+curl "$BASE_URL/v1/spending/$ID" -H "X-API-Key: $API_KEY"      # $ID: the id from a result, or sha256sum of the file
 ```
 
 ### The Claude spending cap

@@ -369,14 +369,20 @@ class CostTracker:
                 "first_at": entry["_first"].isoformat(), "last_at": entry["_last"].isoformat()}
 
     def media(self, media_id: str) -> dict | None:
-        """One recording's spending with every provider request behind it, in order."""
+        """One recording's spending: totals, one entry per job that ran on it (most
+        recent first) and every provider request behind it, in order."""
         mine = self._select(media_id=media_id)
         if not mine:
             return None
         entry = self._entry(mine[0], id=media_id)
+        jobs: dict[str, dict] = {}
         for record in mine:
             self._add(entry, record)
-        return {**self._finish(entry), "records": [_public(r) for r in mine]}
+            job = self._job_key(record)
+            self._add(jobs.setdefault(job, self._entry(record, job=job, media_id=media_id)), record)
+        ordered = sorted(jobs.values(), key=lambda item: item["_last"], reverse=True)
+        return {**self._finish(entry), "jobs": [self._finish(item) for item in ordered],
+                "records": [_public(r) for r in mine]}
 
     def summary(self, since: datetime | None = None, until: datetime | None = None,
                 media_id: str | None = None, limit: int = 100) -> dict:
