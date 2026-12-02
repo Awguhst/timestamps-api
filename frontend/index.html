@@ -88,6 +88,9 @@
   .key { display: inline-flex; align-items: center; gap: 10px; color: var(--muted); font-size: 14px; }
   .key input { width: min(320px, 60vw); padding: 7px 10px; border-radius: var(--radius-sm); border: 1px solid var(--line-2); background: var(--surface); }
   .key input:focus { border-color: var(--brand-400); outline: none; box-shadow: 0 0 0 3px rgb(var(--glow-1) / .14); }
+  .key input::placeholder { color: var(--faint); }
+  .key.wide { flex: 1 1 100%; flex-wrap: wrap; }
+  .key.wide input { flex: 1 1 280px; width: auto; min-width: 0; }
   .primary { background: linear-gradient(180deg, var(--brand-400), var(--brand-500)); color: var(--accent-ink); border-color: transparent; font-weight: 600; padding: 10px 20px;
              box-shadow: inset 0 1px 0 #ffffff47, 0 1px 2px #0000004d, 0 4px 12px -4px rgb(var(--glow-1) / .5); }
   .primary:hover:not(:disabled) { background: linear-gradient(180deg, var(--brand-300), var(--brand-400)); border-color: transparent;
@@ -156,14 +159,15 @@
 <main>
   <section class="card" aria-labelledby="title">
     <h1 id="title">Find where the programme starts</h1>
-    <p class="lead">Upload a recording of a TV broadcast made around the announced start of the show: the middle of the recording is taken as that moment. The <span id="step">15</span> minutes after it are transcribed with ElevenLabs and read by Claude, which finds the exact moment the show begins after the adverts, promos or news, and names it. If the show is already running there or has not started, the <span id="step-2">15</span> minutes before are added, up to <span id="minutes">30</span> in total.</p>
+    <p class="lead">Upload a recording of a TV broadcast made around the announced start of the show: the middle of the recording is taken as that moment. The whole recording is transcribed with ElevenLabs and read by Claude, which finds the exact moment the show begins after the adverts, promos or news, and names it. When the recording holds other programmes too, such as the news, add keywords for the show you want, so that only its start is reported.</p>
     <form id="form">
       <label class="drop" id="drop">
         <input id="file" type="file" accept="audio/*,video/*,.mkv,.mov,.m4a,.opus,.amr,.3gp,.caf,.ts">
         <span class="drop-title" id="drop-title">Choose a recording or drop it here</span>
-        <span class="drop-hint" id="drop-hint">Video or audio · up to <span id="max-mb">2048</span> MB · at most <span id="minutes-2">30</span> minutes around the announced start are analysed</span>
+        <span class="drop-hint" id="drop-hint">Video or audio · up to <span id="max-mb">2048</span> MB · analysed from start to end, up to <span id="minutes">240</span> minutes</span>
       </label>
       <div class="row">
+        <label class="key wide">Show keywords <input id="keywords" type="text" maxlength="300" autocomplete="off" spellcheck="false" placeholder="Optional: the show's name, genre or hosts, e.g. Игри на волята, реалити"></label>
         <label class="key" id="key-row" hidden>API key <input id="key" type="password" autocomplete="off" spellcheck="false"></label>
       </div>
       <button id="submit" class="primary" type="submit" disabled>Find the start</button>
@@ -225,7 +229,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const STAGES = {
-  queued: "Waiting for a free worker", probing: "Reading the file", extracting: "Extracting the first minutes of audio",
+  queued: "Waiting for a free worker", probing: "Reading the file", extracting: "Extracting the audio",
   transcribing: "Transcribing the speech", detecting: "Claude is reading the transcript",
 };
 const STAGE_BAR = { queued: 32, probing: 34, extracting: 38, transcribing: 45, detecting: 85 };
@@ -270,8 +274,7 @@ async function loadHealth() {
   try {
     const health = state.health = await (await fetch("/health")).json();
     $("max-mb").textContent = health.limits.max_upload_mb;
-    for (const id of ["minutes", "minutes-2"]) $(id).textContent = health.analysis_minutes;
-    for (const id of ["step", "step-2"]) $(id).textContent = health.analysis_step_minutes;
+    if ($("minutes")) $("minutes").textContent = health.analysis_minutes;  // gone once a file is picked
     $("key-row").hidden = !health.auth_required;
     const ready = health.status === "ok";
     status.textContent = ready ? `Ready · ${health.model}` : "Not configured";
@@ -292,6 +295,7 @@ function renderSnippet() {
   const curl = `curl${key} -F "file=@recording.mp4"`;
   $("snippet").textContent = [
     `${curl} "${api}"`,
+    `${curl} -F "keywords=Игри на волята, реалити" "${api}"`,
     `${curl} -N "${api}?stream=true"`,
     `curl${key} "${location.origin}/v1/program-start/<id>"`,
     `curl${key} "${location.origin}/v1/spending/<id>"`,
@@ -361,6 +365,8 @@ function upload(event) {
   xhr.onerror = () => { done(); $("progress").hidden = true; showError("Network error: the server could not be reached."); };
 
   const form = new FormData();
+  const keywords = $("keywords").value.trim();
+  if (keywords) form.append("keywords", keywords);  // the show to find; Claude gets it with the transcript
   form.append("file", file, file.name);
   xhr.send(form);
 }
@@ -369,12 +375,9 @@ function handleEvent(event, file) {
   if (event.event === "progress") {
     let label = STAGES[event.stage] || event.stage;
     if (event.stage === "transcribing" && event.to_seconds != null) {
-      const span = `${fmtClock(event.from_seconds)} to ${fmtClock(event.to_seconds)}`;
-      label = event.direction === "before"
-        ? `Start not after the announced time · transcribing the part before it (${span})`
-        : `Transcribing from the announced start (${span})`;
+      label = `Transcribing the recording (${fmtClock(event.from_seconds)} to ${fmtClock(event.to_seconds)})`;
     } else if (event.stage === "detecting" && event.to_seconds != null) {
-      label = `Claude is reading ${fmtClock(event.from_seconds)} to ${fmtClock(event.to_seconds)}${event.pass > 1 ? ` (pass ${event.pass})` : ""}`;
+      label = `Claude is reading ${fmtClock(event.from_seconds)} to ${fmtClock(event.to_seconds)}`;
     }
     $("stage").textContent = `${label}…`;
     setBar(STAGE_BAR[event.stage] || 40, ["transcribing", "detecting", "queued"].includes(event.stage));
@@ -393,8 +396,8 @@ function render(result, file) {
   stamp.classList.toggle("none", !start.found);
   const span = `${fmtClock(result.analyzed_from_seconds)} to ${fmtClock(result.analyzed_to_seconds)}`;
   const NOT_FOUND = {
-    already_running: `Already running at ${fmtClock(result.analyzed_from_seconds)}: the show started earlier`,
-    not_started: `Not started by ${fmtClock(result.analyzed_to_seconds)}`,
+    already_running: `Already running at ${fmtClock(result.analyzed_from_seconds)}: the show started before the recording`,
+    not_started: result.keywords ? `The wanted show does not start between ${span}` : `No show starts by ${fmtClock(result.analyzed_to_seconds)}`,
     no_speech: `No speech between ${span}`,
   };
   stamp.textContent = start.found ? start.timestamp : NOT_FOUND[start.status] || `Not found between ${span}`;
@@ -413,13 +416,13 @@ function render(result, file) {
     sub.append(pill);
   }
   const timing = result.cached ? "reused from an earlier upload" : `processed in ${(result.timings_ms.total / 1000).toFixed(1)} s`;
-  const passes = `${result.passes} ${result.passes === 1 ? "pass" : "passes"}`;
-  const analysed = `${fmtTime(result.analyzed_seconds)} analysed (${span}) of ${fmtTime(result.duration_seconds)} in ${passes}`
+  const analysed = `${fmtTime(result.analyzed_seconds)} analysed (${span}) of ${fmtTime(result.duration_seconds)}`
     + ` · announced start at ${fmtClock(result.anchor_seconds)}`;
   const cost = result.cost;
   const spent = cost ? ` · ${cost.request.usd ? `cost ${fmtUsd(cost.request.usd)}` : "no new cost"}`
                        + ` · ${fmtUsd(cost.media.usd)} for this file so far` : "";
-  $("meta").textContent = `${analysed} · ${result.media_type} · ${plural(result.transcript.utterances, "utterance")} · ${timing}${spent}`;
+  const wanted = result.keywords ? `Looked for “${result.keywords}” · ` : "";
+  $("meta").textContent = `${wanted}${analysed} · ${result.media_type} · ${plural(result.transcript.utterances, "utterance")} · ${timing}${spent}`;
   const notes = [];
   if (result.detection.status === "skipped") notes.push("No speech was transcribed in the analysed part, so there was nothing for Claude to read.");
   $("note").textContent = notes.join(" "); $("note").hidden = !notes.length;
@@ -457,10 +460,9 @@ function fmtTimeOfDay(iso) {
 function requestLabel(record) {
   const d = record.detail || {};
   if (record.service === "elevenlabs") {
-    const span = d.step ? ` · step ${d.step} (${fmtClock(d.from_seconds)} to ${fmtClock(d.to_seconds)})` : "";
-    return `ElevenLabs · transcription${span}`;
+    return `ElevenLabs · transcription${d.to_seconds != null ? ` (${fmtClock(d.from_seconds)} to ${fmtClock(d.to_seconds)})` : ""}`;
   }
-  if (record.purpose === "detection") return `Claude · detection${d.pass ? ` · pass ${d.pass} (first ${fmtTime(d.analyzed_seconds)})` : ""}`;
+  if (record.purpose === "detection") return `Claude · detection${d.to_seconds != null ? ` (${fmtClock(d.from_seconds)} to ${fmtClock(d.to_seconds)})` : ""}`;
   return `Claude · ${record.purpose}`;
 }
 function requestUsage(record) {

@@ -174,6 +174,23 @@ def test_the_other_statuses_come_back_without_a_time(tmp_path):
     assert detect(detector, speech(3))["status"] == "not_started"
 
 
+def test_keywords_for_the_wanted_show_reach_claude_with_the_transcript(tmp_path):
+    detector, client = make(tmp_path, lambda request: answer(2))
+    assert detect(detector, speech(3), wanted="Игри на волята, реалити")["found"] is True
+    assert detect(detector, speech(3))["found"] is True
+    with_keywords, without = client.calls
+    lines = with_keywords["messages"][0]["content"].splitlines()
+    # The keywords follow the header, before the blank line and the numbered lines.
+    assert lines[0].endswith("it often starts later.") and lines[1] == "Keywords for the show to find: Игри на волята, реалити"
+    assert lines[2] == "" and lines[3] == "1 [0:00] Реплика 1"
+    # The rules about the wanted show are only sent when there are keywords.
+    assert with_keywords["system"] == f"{det.SYSTEM}\n\n{det.WANTED}" and "even if it is news" in det.WANTED
+    assert without["system"] == det.SYSTEM and "Keywords" not in without["messages"][0]["content"]
+    # Keywords are one clean line of text, whatever was sent; blank ones are no keywords.
+    assert det.wanted_show("  Игри \n на\tволята\x00 ") == "Игри на волята"
+    assert det.wanted_show("") is None and det.wanted_show(" \n ") is None and det.wanted_show(None) is None
+
+
 def test_the_effort_level_follows_the_settings(tmp_path):
     detector, client = make(tmp_path, lambda request: answer(1), anthropic_effort="low")
     assert detect(detector, speech(3))["found"] is True

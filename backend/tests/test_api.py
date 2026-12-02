@@ -43,17 +43,17 @@ def test_one_upload_returns_where_the_programme_starts(build, media_files, tmp_p
         assert body["id"] == hashlib.sha256(media_files["video"].read_bytes()).hexdigest()
         assert body["media_type"] == "video" and body["filename"] == "clip.mp4"
         assert body["duration_seconds"] == pytest.approx(3, abs=0.2)
-        # The announced start is the middle of the recording; the part after it is analysed first.
+        # The announced start is the middle of the recording; the whole recording is analysed, once.
         assert body["anchor_seconds"] == pytest.approx(1.5, abs=0.1) and body["passes"] == 1
-        assert body["analyzed_from_seconds"] == pytest.approx(1.5, abs=0.1)
+        assert body["analyzed_from_seconds"] == 0
         assert body["analyzed_to_seconds"] == pytest.approx(3, abs=0.2)
-        assert body["analyzed_seconds"] == pytest.approx(1.5, abs=0.2) and body["analysis_limit_seconds"] == 1800
-        # The fake transcript (relative to the part) has two utterances, one ending at 1.95 s and the next
-        # starting at 2.0 s; Claude says the show starts on the second: the cut is in the gap, 1.5 s in.
-        assert body["program_start"] == {"found": True, "status": "found", "seconds": pytest.approx(3.475, abs=0.1),
-                                         "timestamp": body["program_start"]["timestamp"],
+        assert body["analyzed_seconds"] == pytest.approx(3, abs=0.2) and body["analysis_limit_seconds"] == 240 * 60
+        assert "analysis_step_seconds" not in body
+        # The fake transcript has two utterances, one ending at 1.95 s and the next starting at 2.0 s;
+        # Claude says the show starts on the second: the cut is in the gap between them.
+        assert body["program_start"] == {"found": True, "status": "found", "seconds": pytest.approx(1.975, abs=0.002),
+                                         "timestamp": "00:00:01.975",
                                          "title": "Шоу", "keywords": ["реалити", "игра"]}
-        assert body["program_start"]["timestamp"].startswith("00:00:03.")
         assert body["detection"] == {"status": "complete", "model": DEFAULT_MODEL}
         assert body["transcript"] == {"language": "bul", "utterances": 2, "sounds": 0, "speech_seconds": 2.5}
         assert body["cached"] is False and {"extract", "transcribe", "detect", "total"} <= set(body["timings_ms"])
@@ -71,125 +71,162 @@ def test_identical_upload_is_served_from_cache_without_provider_calls(build, med
     assert len(transcriber.calls) == 1 and len(claude.calls) == 1
 
 
-def test_the_analysis_starts_at_the_middle_of_the_recording(build, media_files):
-    # The file declares ~12 s but holds 75 s of audio: its real length is measured, so the
-    # announced start is taken at 37.5 s and the part after it (37.5 s, to the end) is analysed
-    # first. With a one-minute window nothing beyond that part is extracted, sent or billed.
-    client, transcriber, _ = build(analysis_minutes=1)
-    with client:
-        body = upload(client, media_files["lying_long"]).json()
-        detail = client.post("/v1/spending/media", json={"id": body["id"]}).json()
-    assert body["duration_seconds"] == pytest.approx(75, abs=0.5) and body["anchor_seconds"] == pytest.approx(37.5, abs=0.3)
-    assert body["analyzed_from_seconds"] == pytest.approx(37.5, abs=0.3) and body["analyzed_to_seconds"] == pytest.approx(75, abs=0.5)
-    assert body["analyzed_seconds"] == pytest.approx(37.5, abs=0.5) and body["analysis_limit_seconds"] == 60
-    assert body["analysis_step_seconds"] == 60 and body["passes"] == 1
-    assert transcriber.durations == [pytest.approx(37.5, abs=0.5)]
-    record = detail["records"][0]
-    assert record["purpose"] == "transcription" and record["usage"]["source"] == "measured"
-    assert record["usage"]["audio_seconds"] == pytest.approx(37.5, abs=0.5)
-    assert record["detail"]["from_seconds"] == pytest.approx(37.5, abs=0.3)
-    assert body["cost"]["request"]["services"]["elevenlabs"] == pytest.approx(37.5 * 0.20 / 3600, abs=1e-5)
-
-
-def test_the_part_before_the_anchor_is_transcribed_only_when_the_start_is_not_after_it(build, media_files):
-    # A 75-second recording: 37.5 s after the middle first (one-minute steps), then the 37.5 s before it.
-    client, transcriber, claude = build(analysis_minutes=2, analysis_step_minutes=1)
-    with client:
-        # The show starts in the part after the anchor: one transcription, one Claude request.
-        body = upload(client, media_files["lying_long"]).json()
-        assert body["passes"] == 1 and body["analyzed_seconds"] == pytest.approx(37.5, abs=0.5)
-        # The anchor (the measured middle) plus the gap between the fake utterances at 1.95-2.0 s.
-        assert body["program_start"]["seconds"] == pytest.approx(body["anchor_seconds"] + 1.975, abs=0.002)
-        assert transcriber.durations == [pytest.approx(37.5, abs=0.5)] and len(claude.calls) == 1
-        assert body["cost"]["request"]["requests"] == 2
-
-    # The same recording when the show is already running after the anchor: the part before is
-    # added and Claude reads the whole transcript, in time order, with every time absolute.
-    claude = FakeAnthropic(lambda request: answer(status="already_running") if len(claude.calls) == 1 else answer(5))
-    transcriber = FakeTranscriber()
-    client, _, _ = build(transcriber=transcriber, claude=claude, analysis_minutes=2, analysis_step_minutes=1,
-                         data_dir=media_files["video"].parent / "two-steps")
+def test_the_whole_recording_is_transcribed_whatever_length_it_declares(build, media_files):
+    # The file declares ~12 s but holds 75 s of audio: its real length is measured, all of it is
+    # transcribed in one go and billed, and the announced start is taken at its middle, 37.5 s.
+    client, transcriber, claude = build()
     with client:
         response = upload(client, media_files["lying_long"], stream="true")
         events = [json.loads(line) for line in response.text.splitlines()]
         body = events[-1]["result"]
-        records = client.post("/v1/spending/media", json={"id": body["id"]}).json()["records"]
-        job = client.post("/v1/spending").json()["jobs"][0]
-    # Every provider request says which step or pass it was, and the job sums them up.
-    assert [(r["purpose"], r["detail"].get("step") or r["detail"].get("pass")) for r in records] == [
-        ("transcription", 1), ("detection", 1), ("transcription", 2), ("detection", 2)]
-    assert records[0]["detail"]["from_seconds"] == pytest.approx(37.5, abs=0.3)
-    assert records[2]["detail"]["from_seconds"] == 0 and records[2]["detail"]["to_seconds"] == pytest.approx(37.5, abs=0.5)
-    assert records[3]["detail"]["from_seconds"] == 0 and records[3]["detail"]["to_seconds"] == pytest.approx(75, abs=0.5)
-    assert all(r["job"] == body["job"] for r in records)
-    assert job["job"] == body["job"] and job["purpose_requests"] == {"transcription": 2, "detection": 2}
-    assert job["audio_seconds"] == pytest.approx(75, abs=1)
-    assert transcriber.durations == [pytest.approx(37.5, abs=0.5), pytest.approx(37.5, abs=0.5)]
-    assert len(claude.calls) == 2
-    lines = claude.calls[1]["messages"][0]["content"].splitlines()
-    assert lines[0].startswith("Lines 0:00 to 1:15 of one recording, lines 1 to 6:")
-    assert lines[0].endswith("The show was announced to start at 0:37; it often starts later.")
-    # Header, blank line, then the lines: the part before the anchor comes first, with a marker for the gap.
-    assert lines[2].startswith("1 [0:00] Здравейте") and lines[4] == "3 [0:02] [no speech for 35 s]"
-    assert lines[5].startswith("4 [0:37] Здравейте") and lines[7] == "6 [0:40] [no speech for 35 s]"
-    assert body["passes"] == 2 and body["analyzed_seconds"] == pytest.approx(75, abs=1)
+        detail = client.post("/v1/spending/media", json={"id": body["id"]}).json()
+    assert body["duration_seconds"] == pytest.approx(75, abs=0.5) and body["anchor_seconds"] == pytest.approx(37.5, abs=0.3)
     assert body["analyzed_from_seconds"] == 0 and body["analyzed_to_seconds"] == pytest.approx(75, abs=0.5)
-    assert body["program_start"]["found"] is True
-    assert body["program_start"]["seconds"] == pytest.approx(body["anchor_seconds"] + 1.975, abs=0.002)   # line 5: after the anchor
-    stages = [(e["stage"], e.get("pass"), e.get("direction")) for e in events if e["event"] == "progress"]
-    assert [s for s in stages if s[1]] == [("transcribing", 1, "after"), ("detecting", 1, None),
-                                           ("transcribing", 2, "before"), ("detecting", 2, None)]
-    second = next(e for e in events if e.get("stage") == "transcribing" and e.get("pass") == 2)
-    assert second["from_seconds"] == 0 and second["to_seconds"] == pytest.approx(37.5, abs=0.5)
+    assert body["analyzed_seconds"] == pytest.approx(75, abs=0.5) and body["passes"] == 1
+    assert transcriber.durations == [pytest.approx(75, abs=0.5)] and len(claude.calls) == 1
+    # Claude reads the recording from its first second, and is told when the show was announced.
+    lines = claude.calls[0]["messages"][0]["content"].splitlines()
+    assert lines[0].startswith("Lines 0:00 to 1:15 of one recording, lines 1 to 3:")
+    assert lines[0].endswith("The show was announced to start at 0:37; it often starts later.")
+    assert lines[2].startswith("1 [0:00] Здравейте") and lines[4] == "3 [0:02] [no speech for 72 s]"
+    assert body["program_start"]["seconds"] == pytest.approx(1.975, abs=0.002)   # the gap between the fake utterances
+    # One transcription and one Claude request, each recorded with what it covered.
+    stages = [(e["stage"], e["pass"]) for e in events if e["event"] == "progress" and "pass" in e]
+    assert stages == [("transcribing", 1), ("detecting", 1)]
+    assert all("direction" not in e for e in events)
+    records = detail["records"]
+    assert [(r["purpose"], r["detail"].get("step") or r["detail"].get("pass")) for r in records] == [
+        ("transcription", 1), ("detection", 1)]
+    assert all(r["detail"]["from_seconds"] == 0 and r["detail"]["to_seconds"] == pytest.approx(75, abs=0.5) for r in records)
+    assert records[0]["usage"]["source"] == "measured" and records[0]["usage"]["audio_seconds"] == pytest.approx(75, abs=0.5)
     cost = body["cost"]["request"]
-    assert cost["requests"] == 4 and cost["services"]["elevenlabs"] == pytest.approx(75 * 0.20 / 3600, abs=1e-4)
+    assert cost["requests"] == 2 and cost["services"]["elevenlabs"] == pytest.approx(75 * 0.20 / 3600, abs=1e-5)
 
 
-def test_an_explicit_anchor_moves_the_analysed_part(build, media_files):
-    client, transcriber, claude = build(analysis_minutes=2, analysis_step_minutes=1)
+def test_a_recording_longer_than_the_ceiling_is_analysed_around_the_announced_start(build, media_files):
+    # A 75-second recording under a one-minute ceiling: the minute around the middle (7.5 s to 67.5 s).
+    client, transcriber, claude = build(analysis_minutes=1)
+    with client:
+        body = upload(client, media_files["lying_long"]).json()
+        assert body["analysis_limit_seconds"] == 60 and body["analyzed_seconds"] == pytest.approx(60, abs=0.2)
+        assert body["analyzed_from_seconds"] == pytest.approx(7.5, abs=0.3) and body["analyzed_to_seconds"] == pytest.approx(67.5, abs=0.5)
+        # Every time stays absolute: the lines and the answer count from the start of the recording.
+        lines = claude.calls[0]["messages"][0]["content"].splitlines()
+        assert lines[0].startswith("Lines 0:07 to 1:07 of one recording") and lines[2].startswith("1 [0:07] Здравейте")
+        assert body["program_start"]["seconds"] == pytest.approx(body["analyzed_from_seconds"] + 1.975, abs=0.002)
+        # Announced near the end: the last minute. That is another part, so it is transcribed too.
+        late = upload(client, media_files["lying_long"], anchor=70).json()
+        assert late["cached"] is False and late["analyzed_from_seconds"] == pytest.approx(15, abs=0.5)
+        assert late["analyzed_to_seconds"] == pytest.approx(75, abs=0.5)
+        # Announced at the very beginning: the first minute.
+        early = upload(client, media_files["lying_long"], anchor=5).json()
+        assert early["analyzed_from_seconds"] == 0 and early["analyzed_to_seconds"] == pytest.approx(60, abs=0.2)
+    assert transcriber.durations == [pytest.approx(60, abs=0.2)] * 3 and len(claude.calls) == 3
+
+
+def test_an_explicit_anchor_tells_claude_when_the_show_was_announced(build, media_files):
+    client, transcriber, claude = build()
     with client:
         body = upload(client, media_files["lying_long"], anchor=10).json()
-        assert body["anchor_seconds"] == 10 and body["analyzed_from_seconds"] == 10
-        assert body["analyzed_to_seconds"] == pytest.approx(70, abs=0.1) and body["passes"] == 1
-        assert body["program_start"]["timestamp"] == "00:00:11.975"
-        # Another anchor for the same file is another analysis; the same anchor is served from the store.
+        assert body["anchor_seconds"] == 10 and body["analyzed_from_seconds"] == 0
+        assert body["analyzed_to_seconds"] == pytest.approx(75, abs=0.5) and body["passes"] == 1
+        assert body["program_start"]["timestamp"] == "00:00:01.975"
+        assert "announced to start at 0:10;" in claude.calls[0]["messages"][0]["content"].splitlines()[0]
+        # Another anchor for the same file: Claude reads the stored transcript again, nothing is transcribed.
         again = upload(client, media_files["lying_long"], anchor=20).json()
         assert again["anchor_seconds"] == 20 and again["cached"] is False
+        assert again["cost"]["request"]["services"]["elevenlabs"] == 0 and again["cost"]["request"]["requests"] == 1
+        assert "announced to start at 0:20;" in claude.calls[1]["messages"][0]["content"].splitlines()[0]
+        # The same anchor is served from the store; no anchor means the middle again.
         assert upload(client, media_files["lying_long"], anchor=20).json()["cached"] is True
+        middle = upload(client, media_files["lying_long"]).json()
+        assert middle["anchor_seconds"] == pytest.approx(37.5, abs=0.3) and middle["cached"] is False
         assert upload(client, media_files["lying_long"], anchor=100).status_code == 422   # beyond the end
         assert upload(client, media_files["lying_long"], anchor=-1).status_code == 422
-    assert transcriber.durations == [pytest.approx(60, abs=0.1), pytest.approx(55, abs=0.5)]
-    assert len(claude.calls) == 2
+        assert upload(client, media_files["lying_long"]).json()["cached"] is True   # the refused ones changed nothing
+    assert transcriber.durations == [pytest.approx(75, abs=0.5)]
+    assert len(claude.calls) == 3
 
 
-def test_a_claude_failure_in_the_second_pass_keeps_every_paid_transcript(build, media_files):
+def keyword_line(request):
+    """The keywords line of a Claude request, or None when it has none."""
+    return next((line for line in request["messages"][0]["content"].splitlines() if line.startswith("Keywords")), None)
+
+
+def test_keywords_say_which_show_to_find(build, media_files):
+    # Claude finds a show on line 2 unless it is asked for the news, which does not start in the recording.
     def handler(request):
-        if len(claude.calls) == 1:
-            return answer(status="already_running")
-        return api_error(anthropic.InternalServerError, 500)
+        return answer(status="not_started", title="") if "новини" in (keyword_line(request) or "") else answer(2)
     claude = FakeAnthropic(handler)
+    client, transcriber, _ = build(claude=claude)
+    with client:
+        plain = upload(client, media_files["video"]).json()
+        assert plain["keywords"] is None and plain["program_start"]["found"] is True
+        assert keyword_line(claude.calls[0]) is None
+
+        # As a query parameter: the same file is read again by Claude, never transcribed again.
+        wanted = upload(client, media_files["video"], keywords="  Игри на\tволята,  реалити ").json()
+        assert wanted["keywords"] == "Игри на волята, реалити" and wanted["cached"] is False
+        assert wanted["program_start"]["found"] is True and wanted["cost"]["request"]["services"]["elevenlabs"] == 0
+        assert keyword_line(claude.calls[1]) == "Keywords for the show to find: Игри на волята, реалити"
+        assert len(transcriber.calls) == 1 and len(claude.calls) == 2
+        # The same keywords again come from the store; the id fetches the latest analysis of the file.
+        assert upload(client, media_files["video"], keywords="Игри на волята, реалити").json()["cached"] is True
+        assert client.get(f"/v1/program-start/{wanted['id']}").json()["keywords"] == "Игри на волята, реалити"
+        assert len(claude.calls) == 2
+
+        # As a form field next to the file. Another show, which does not start in the recording.
+        with media_files["video"].open("rb") as handle:
+            news = client.post("/v1/program-start", data={"keywords": "новини"},
+                               files={"file": ("clip.mp4", handle, "video/mp4")}).json()
+        assert news["keywords"] == "новини" and news["program_start"]["status"] == "not_started"
+        assert len(transcriber.calls) == 1 and len(claude.calls) == 3
+        assert keyword_line(claude.calls[2]) == "Keywords for the show to find: новини"
+        # The query parameter wins over the form field, and blank keywords are no keywords.
+        with media_files["video"].open("rb") as handle:
+            both = client.post("/v1/program-start", params={"keywords": " "}, data={"keywords": "новини"},
+                               files={"file": ("clip.mp4", handle, "video/mp4")}).json()
+        assert both["keywords"] is None and both["program_start"]["found"] is True
+        assert len(transcriber.calls) == 1 and len(claude.calls) == 4   # the transcript was paid for once
+
+
+def test_keywords_that_are_too_long_are_refused(build, media_files, tmp_path):
+    client, transcriber, claude = build()
+    with client:
+        assert upload(client, media_files["video"], keywords="я" * 301).status_code == 422
+        with media_files["video"].open("rb") as handle:
+            response = client.post("/v1/program-start", data={"keywords": "я" * 301},
+                                   files={"file": ("clip.mp4", handle, "video/mp4")})
+        assert response.status_code == 422 and "300" in response.json()["detail"]
+        assert upload(client, media_files["video"], keywords="я" * 300).status_code == 200
+        assert list((tmp_path / "data" / "tmp").iterdir()) == []
+    assert len(transcriber.calls) == 1 and len(claude.calls) == 1
+
+
+def test_a_retry_after_a_claude_failure_is_a_job_of_its_own(build, media_files):
+    claude = FakeAnthropic(lambda request: api_error(anthropic.InternalServerError, 500))
     transcriber = FakeTranscriber()
-    client, _, _ = build(transcriber=transcriber, claude=claude, analysis_minutes=2, analysis_step_minutes=1)
+    client, _, _ = build(transcriber=transcriber, claude=claude)
     with client:
         failed = upload(client, media_files["lying_long"])
         assert failed.status_code == 502 and "server error" in failed.json()["detail"]
-        assert len(transcriber.calls) == 2   # both parts were transcribed before Claude failed
-        # On retry neither part is transcribed again, and the first pass's answer is reused.
-        claude.handler = lambda request: answer(5)
+        assert len(transcriber.calls) == 1   # the recording was transcribed before Claude failed
+        # On retry the recording is not transcribed again: only Claude's request is repeated.
+        claude.handler = lambda request: answer(2)
         body = upload(client, media_files["lying_long"]).json()
         jobs = client.post("/v1/spending").json()["jobs"]
         detail = client.get(f"/v1/spending/{body['id']}").json()
-    assert len(transcriber.calls) == 2 and len(claude.calls) == 5   # 1 + 3 failed attempts + 1
-    assert body["passes"] == 2 and body["program_start"]["seconds"] == pytest.approx(body["anchor_seconds"] + 1.975, abs=0.002)
+    assert len(transcriber.calls) == 1 and len(claude.calls) == 4   # 3 failed attempts + 1
+    assert body["passes"] == 1 and body["program_start"]["seconds"] == pytest.approx(1.975, abs=0.002)
     assert body["cost"]["request"]["requests"] == 1   # only the successful Claude request was paid for this time
-    # The two runs are two jobs in the records: the first paid both parts and one pass, the retry one pass.
-    assert [job["purpose_requests"] for job in jobs] == [{"transcription": 0, "detection": 1}, {"transcription": 2, "detection": 1}]
+    # The two runs are two jobs in the records: the first paid the transcription, the retry Claude's request.
+    assert [job["purpose_requests"] for job in jobs] == [{"transcription": 0, "detection": 1}, {"transcription": 1, "detection": 0}]
     assert jobs[0]["job"] == body["job"] != jobs[1]["job"]
-    # The recording's own spending page lists the same two jobs and all four paid requests.
-    assert [job["job"] for job in detail["jobs"]] == [jobs[0]["job"], jobs[1]["job"]] and detail["requests"] == 4
+    # The recording's own spending page lists the same two jobs and both paid requests.
+    assert [job["job"] for job in detail["jobs"]] == [jobs[0]["job"], jobs[1]["job"]] and detail["requests"] == 2
 
 
-def test_a_changed_analysis_window_does_not_reuse_the_old_transcript(build, media_files):
+def test_a_changed_ceiling_does_not_reuse_the_old_transcript(build, media_files):
     client, transcriber, claude = build(analysis_minutes=1)
     with client:
         upload(client, media_files["video"])
@@ -230,10 +267,10 @@ def test_stream_mode_reports_progress_then_result(build, media_files):
     for stage in ("extracting", "transcribing", "detecting"):
         assert stage in stages
     transcribing = next(e for e in events if e.get("stage") == "transcribing" and "to_seconds" in e)
-    assert transcribing["pass"] == 1 and transcribing["direction"] == "after"
-    assert transcribing["from_seconds"] == pytest.approx(1.5, abs=0.1) and transcribing["to_seconds"] == pytest.approx(3, abs=0.2)
+    assert transcribing["pass"] == 1 and "direction" not in transcribing
+    assert transcribing["from_seconds"] == 0 and transcribing["to_seconds"] == pytest.approx(3, abs=0.2)
     assert events[-1]["result"]["passes"] == 1
-    assert events[-1]["result"]["program_start"]["timestamp"].startswith("00:00:03.")
+    assert events[-1]["result"]["program_start"]["timestamp"] == "00:00:01.975"
 
 
 def test_finished_results_can_be_fetched_by_id(build, media_files):
@@ -281,8 +318,8 @@ def test_claude_failure_answers_502_and_keeps_the_paid_transcript(build, media_f
         # Once Claude works again only its request is repeated: the transcription is kept.
         claude.handler = lambda request: answer(1)
         body = upload(client, media_files["video"]).json()
-    # Line 1 opens the analysed part, which starts at the anchor (the middle of the 3 s clip).
-    assert body["program_start"]["found"] is True and body["program_start"]["seconds"] == pytest.approx(1.5, abs=0.1)
+    # Line 1 opens the recording: the show starts with it, at 0.
+    assert body["program_start"]["found"] is True and body["program_start"]["seconds"] == 0
     assert body["cached"] is False
     assert body["cost"]["request"]["requests"] == 1 and body["cost"]["request"]["services"]["elevenlabs"] == 0
     assert len(transcriber.calls) == 1 and len(claude.calls) == 3
@@ -294,8 +331,8 @@ def test_a_show_start_outside_the_analysed_parts_is_a_valid_answer(build, media_
     client, transcriber, _ = build(claude=claude)
     with client:
         body = upload(client, media_files["video"]).json()
-    # Both parts were tried (after the anchor, then before it) and Claude read the transcript twice.
-    assert body["passes"] == 2 and len(transcriber.calls) == 2 and len(claude.calls) == 2
+    # The whole recording was transcribed and read once: there is nothing more to try.
+    assert body["passes"] == 1 and len(transcriber.calls) == 1 and len(claude.calls) == 1
     assert body["analyzed_from_seconds"] == 0 and body["analyzed_to_seconds"] == pytest.approx(3, abs=0.2)
     assert body["program_start"] == {"found": False, "status": status, "seconds": None, "timestamp": None, "title": "",
                                      "keywords": ["реклами", "новини"]}
@@ -306,7 +343,7 @@ def test_silent_recording_is_not_sent_to_claude(build, media_files):
     client, _, claude = build(transcriber=FakeTranscriber(result={"words": []}))
     with client:
         body = upload(client, media_files["video"]).json()
-    assert body["detection"] == {"status": "skipped", "model": None} and body["passes"] == 2
+    assert body["detection"] == {"status": "skipped", "model": None} and body["passes"] == 1
     assert body["program_start"] == {"found": False, "status": "no_speech", "seconds": None, "timestamp": None,
                                      "title": "", "keywords": []}
     assert body["transcript"]["utterances"] == 0 and claude.calls == []
@@ -319,9 +356,9 @@ def test_tagged_sounds_reach_claude_and_can_be_the_start(build, media_files):
     client, _, _ = build(transcriber=FakeTranscriber(result={"words": words}), claude=claude)
     with client:
         body = upload(client, media_files["video"]).json()
-    assert claude.calls[0]["messages"][0]["content"].splitlines()[-1] == "3 [0:05] (sound: music)"   # 3.5 s + the 1.5 s anchor
-    # The last word ends at 2.55 s and the music starts at 3.5 s into the part: no silence measured, so the middle of the gap.
-    assert body["program_start"]["seconds"] == pytest.approx(1.5 + 3.025, abs=0.1)
+    assert claude.calls[0]["messages"][0]["content"].splitlines()[-1] == "3 [0:03] (sound: music)"   # at 3.5 s
+    # The last word ends at 2.55 s and the music starts at 3.5 s: no silence measured, so the middle of the gap.
+    assert body["program_start"]["seconds"] == pytest.approx(3.025, abs=0.002)
     assert body["transcript"]["sounds"] == 1
 
 
@@ -386,7 +423,7 @@ def test_health_docs_and_ui(build):
         health = client.get("/health").json()
         assert health["status"] == "ok" and health["ffmpeg_available"] and health["auth_required"] is False
         assert health["model"] == DEFAULT_MODEL and health["effort"] == "medium"
-        assert health["analysis_minutes"] == 30 and health["analysis_step_minutes"] == 15
+        assert health["analysis_minutes"] == 240 and "analysis_step_minutes" not in health
         spec = client.get("/openapi.json").json()
         body = spec["paths"]["/v1/program-start"]["post"]["requestBody"]["content"]
         assert body["multipart/form-data"]["schema"]["properties"]["file"]["format"] == "binary"
@@ -521,10 +558,8 @@ def test_every_provider_request_is_priced_and_reported(build, media_files):
         assert [r["purpose"] for r in detail["records"]] == ["transcription", "detection"]
         assert [r["job"] for r in detail["records"]] == [body["job"], body["job"]]
         assert detail["records"][0]["usage"] == {"audio_seconds": 90.0, "source": "audio_duration_secs"}
-        assert detail["records"][0]["detail"] == {"step": 1, "from_seconds": pytest.approx(1.5, abs=0.1),
-                                                  "to_seconds": pytest.approx(3, abs=0.2)}
-        assert detail["records"][1]["detail"] == {"pass": 1, "from_seconds": pytest.approx(1.5, abs=0.1),
-                                                  "to_seconds": pytest.approx(3, abs=0.2)}
+        assert detail["records"][0]["detail"] == {"step": 1, "from_seconds": 0, "to_seconds": pytest.approx(3, abs=0.2)}
+        assert detail["records"][1]["detail"] == {"pass": 1, "from_seconds": 0, "to_seconds": pytest.approx(3, abs=0.2)}
         assert detail["records"][1]["usage"]["input_tokens"] == 500 and detail["records"][1]["model"] == DEFAULT_MODEL
         assert detail["records"][1]["cost_usd"] == pytest.approx(detection)
         assert client.post("/v1/spending/media", json={"id": "0" * 64}).status_code == 404

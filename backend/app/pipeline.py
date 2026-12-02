@@ -1,20 +1,21 @@
-"""Upload -> audio around the announced start, step by step -> Scribe -> transcript -> Claude -> show start.
+"""Upload -> the recording's audio -> Scribe -> transcript -> Claude -> show start.
 
+The whole recording is transcribed, in one go, and Claude reads all of it once.
 The recordings are made around the time the show was announced to start: by
-default that moment is the middle of the recording (``anchor`` overrides it).
-The first step transcribes ``ANALYSIS_STEP_MINUTES`` (15) forward from the
-anchor and Claude reads it. Only when the show's start is not in it (the show
-is already under way, or has not started) is the step before the anchor
-transcribed as well and the whole transcript read again, within
-``ANALYSIS_MINUTES`` (30) in total. Most recordings therefore pay for 15
-minutes of transcription, never for more than 30.
+default that moment is the middle of the recording (``anchor`` overrides it),
+and Claude is told it. ``ANALYSIS_MINUTES`` (240) is only a safety ceiling: of
+a recording longer than that, that much around the anchor is transcribed.
 
 Results are keyed by the SHA-256 of the uploaded bytes. Uploading the same file
 again returns the stored result instantly (no provider cost); identical uploads
 arriving while the first is still processing share its work; a client that
-loses its connection can fetch the finished result later by id. Every
-transcribed step and every pass's answer is stored as soon as it exists, so a
-Claude failure never loses a paid transcription.
+loses its connection can fetch the finished result later by id. The transcript
+is stored as soon as it exists, so a Claude failure never loses a paid
+transcription.
+
+A request may say which show it wants with keywords, and when the show was
+announced. Claude's answer belongs to both: the same file asked about another
+show or another moment keeps its paid transcript and is only read again.
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ from .elevenlabs import MODEL as STT_MODEL, TranscriptionError
 from .uploads import Upload
 
 log = logging.getLogger("program_start")
-CACHE_VERSION = 4
+CACHE_VERSION = 5   # 5: the whole recording in one part (earlier entries hold 15-minute steps)
 MIN_WINDOW_SECONDS = 1.0
 Event = dict[str, Any]
 
@@ -70,15 +71,14 @@ class Job:
 
 
 class ResultCache:
-    """Stored transcripts, pass answers and detections, one JSON file per recording.
+    """Stored transcripts, answers and detections, one JSON file per recording.
 
-    An entry is only reused for the analysis window and step it was made with:
-    after a change of ``ANALYSIS_MINUTES`` or ``ANALYSIS_STEP_MINUTES`` the file
-    is transcribed again."""
+    An entry is only reused for the ceiling it was made with: after a change of
+    ``ANALYSIS_MINUTES`` the file is transcribed again."""
 
-    def __init__(self, directory: Path, ttl_hours: int, limit_seconds: int, step_seconds: int):
+    def __init__(self, directory: Path, ttl_hours: int, limit_seconds: int):
         self.directory, self.ttl = directory, ttl_hours * 3600
-        self.limit, self.step = limit_seconds, step_seconds
+        self.limit = limit_seconds
 
     @property
     def enabled(self) -> bool:
@@ -96,8 +96,7 @@ class ResultCache:
                 path.unlink(missing_ok=True)
                 return None
             entry = json.loads(path.read_text(encoding="utf-8"))
-            if (entry.get("version") != CACHE_VERSION or entry.get("limit") != self.limit
-                    or entry.get("step") != self.step):
+            if entry.get("version") != CACHE_VERSION or entry.get("limit") != self.limit:
                 return None
             return entry
         except (OSError, ValueError, AttributeError):
@@ -126,23 +125,23 @@ class AnalysisService:
     def __init__(self, settings: Settings, transcriber, detector, costs=None):
         self.settings = settings
         self.transcriber = transcriber   # async (audio_path) -> Scribe JSON
-        self.detector = detector         # .detect(segments, silences, window, anchor, label, media, detail)
+        self.detector = detector         # .detect(segments, silences, window, anchor, label, media, detail, wanted)
         self.costs = costs or CostTracker.from_settings(settings)   # what every provider request cost
         self.limit = settings.analysis_seconds
-        self.step = min(settings.analysis_step_seconds, self.limit)
-        self.cache = ResultCache(settings.data_dir / "cache", settings.cache_ttl_hours, self.limit, self.step)
+        self.cache = ResultCache(settings.data_dir / "cache", settings.cache_ttl_hours, self.limit)
         self.slots = asyncio.Semaphore(settings.max_concurrent_jobs)
-        self.jobs: dict[str, Job] = {}   # "<sha>:<anchor>" -> the job every identical upload joins
+        self.jobs: dict[str, Job] = {}   # "<sha>:<anchor>:<keywords>" -> the job every identical upload joins
 
     # ----- job management -------------------------------------------------
-    def submit(self, upload: Upload, anchor: float | None = None) -> Job:
-        """Start processing, or join an identical upload (same file, same anchor) that is already running."""
-        key = f"{upload.sha256}:{'mid' if anchor is None else round(anchor, 3)}"
+    def submit(self, upload: Upload, anchor: float | None = None, wanted: str | None = None) -> Job:
+        """Start processing, or join an identical upload (same file, anchor and keywords) that is already
+        running. ``wanted`` holds the keywords for the show to find; None means the show that begins around the anchor."""
+        key = f"{upload.sha256}:{'mid' if anchor is None else round(anchor, 3)}:{wanted or ''}"
         if key in self.jobs:
             shutil.rmtree(upload.path.parent, ignore_errors=True)
             return self.jobs[key]
         job = Job()
-        job.task = task = asyncio.create_task(self._process(upload, anchor, job.emit))
+        job.task = task = asyncio.create_task(self._process(upload, anchor, wanted, job.emit))
         self.jobs[key] = job
 
         def finished(_):
@@ -163,7 +162,8 @@ class AnalysisService:
         return self.cache.get(sha256), progress
 
     # ----- the pipeline ---------------------------------------------------
-    async def _process(self, upload: Upload, anchor: float | None, emit: Callable[[Event], None]) -> dict:
+    async def _process(self, upload: Upload, anchor: float | None, wanted: str | None,
+                       emit: Callable[[Event], None]) -> dict:
         started = time.perf_counter()
         since = CostTracker.now()   # provider requests recorded from here on are this request's
         timings: dict[str, int] = {}
@@ -176,18 +176,26 @@ class AnalysisService:
         job = uuid.uuid4().hex[:16]   # names this run's provider requests in the spending records
         try:
             entry = self.cache.get(upload.sha256)
-            if entry is not None and anchor is not None and abs(entry["anchor"] - anchor) > 0.5:
-                entry = None   # analysed around another moment: start over
+            at = None if entry is None else entry["duration"] / 2 if anchor is None else anchor
+            if entry is not None and abs(entry["anchor"] - at) > 0.5:
+                if at <= entry["duration"] and entry["windows"] == self.windows(at, entry["duration"]):
+                    # Announced at another moment: the same transcript, read again.
+                    entry = {**entry, "anchor": round(at, 3), "passes": [], "detection": None}
+                else:
+                    entry = None   # another part of a long recording (or an impossible anchor): start over
+            if entry is not None and entry.get("wanted") != wanted:
+                # Asked about another show: the paid transcripts stay, Claude reads them again.
+                entry = {**entry, "wanted": wanted, "passes": [], "detection": None}
             if entry is None or entry.get("detection") is None:
-                entry = await self._analyze(upload, entry, anchor, emit, lap, job)
+                entry = await self._analyze(upload, entry, anchor, wanted, emit, lap, job)
             timings["total"] = round((time.perf_counter() - started) * 1000)
             cost = self.costs.cost_of(upload.sha256, since)
             cached = cost["request"]["requests"] == 0   # nothing was paid for: everything came from the store
             result = build_result(entry, cached, timings, upload.filename, cost, None if cached else job)
             start = result["program_start"]
-            log.info("id=%s job=%s size=%d anchor=%.1fs analysed=%.1fs passes=%d cached=%s start=%s title=%r "
-                     "cost=$%.4f timings=%s", upload.sha256[:12], job, upload.size, result["anchor_seconds"],
-                     result["analyzed_seconds"], result["passes"], cached,
+            log.info("id=%s job=%s size=%d anchor=%.1fs keywords=%r analysed=%.1fs passes=%d cached=%s start=%s "
+                     "title=%r cost=$%.4f timings=%s", upload.sha256[:12], job, upload.size,
+                     result["anchor_seconds"], wanted, result["analyzed_seconds"], result["passes"], cached,
                      start["timestamp"] if start["found"] else start["status"], start["title"],
                      cost["request"]["usd"], timings)
             return result
@@ -195,15 +203,18 @@ class AnalysisService:
             shutil.rmtree(upload.path.parent, ignore_errors=True)
 
     def windows(self, anchor: float, duration: float) -> list[list[float]]:
-        """The parts of the recording to transcribe, in the order they are tried:
-        forward from the anchor first, then backward from it, within the limit."""
-        forward = [anchor, min(duration, anchor + self.step)]
-        remaining = self.limit - (forward[1] - forward[0])
-        backward = [max(0.0, anchor - min(self.step, remaining)), anchor]
-        return [[round(a, 3), round(b, 3)] for a, b in (forward, backward) if b - a >= MIN_WINDOW_SECONDS]
+        """What is transcribed, as a list of one part: the whole recording, or, when it
+        is longer than the ceiling, the ceiling's worth around the anchor."""
+        if duration <= self.limit:
+            start, end = 0.0, duration
+        else:
+            start = min(max(0.0, anchor - self.limit / 2), duration - self.limit)
+            end = start + self.limit
+        return [[round(start, 3), round(end, 3)]] if end - start >= MIN_WINDOW_SECONDS else []
 
-    async def _analyze(self, upload: Upload, entry: dict | None, anchor: float | None, emit, lap, job: str) -> dict:
-        """Transcribe the parts around the anchor one by one and read them after each until the show is found."""
+    async def _analyze(self, upload: Upload, entry: dict | None, anchor: float | None, wanted: str | None,
+                       emit, lap, job: str) -> dict:
+        """Transcribe the recording (unless its transcript is stored) and have Claude read it."""
         sha = upload.sha256
         mark = time.perf_counter()
         emit({"stage": "queued"})
@@ -221,10 +232,10 @@ class AnalysisService:
                                                  f"({duration:.1f} s).")
                     entry = {"version": CACHE_VERSION, "id": sha, "filename": upload.filename,
                              "media_type": info.media_type, "duration": duration, "anchor": round(at, 3),
-                             "limit": self.limit, "step": self.step, "windows": self.windows(at, duration),
-                             "parts": [], "passes": [], "detection": None}
+                             "limit": self.limit, "windows": self.windows(at, duration),
+                             "wanted": wanted, "parts": [], "passes": [], "detection": None}
                 emit({"stage": "extracting"})
-                # Every part that is not transcribed yet is extracted now, so the
+                # The audio that is not transcribed yet is extracted now, so the
                 # upload can be deleted before the long remote steps begin.
                 audio = await asyncio.to_thread(self._extract_parts, upload, entry)
             except media.MediaError as exc:
@@ -282,8 +293,7 @@ class AnalysisService:
         mark = time.perf_counter()
         start = entry["windows"][index][0]
         span = {"step": index + 1, "from_seconds": start, "to_seconds": round(start + duration, 1)}
-        emit({"stage": "transcribing", "pass": index + 1, "from_seconds": start, "to_seconds": span["to_seconds"],
-              "direction": "after" if start >= entry["anchor"] else "before", "anchor_seconds": entry["anchor"]})
+        emit({"stage": "transcribing", "pass": index + 1, "from_seconds": start, "to_seconds": span["to_seconds"]})
         # The silences are measured while Scribe works (seconds of CPU, no cost)
         # and kept with the transcript, so the detection never needs the media again.
         silence_scan = asyncio.create_task(asyncio.to_thread(self._silences, audio))
@@ -331,7 +341,8 @@ class AnalysisService:
             return await self.detector.detect(segments, silences, window, entry["anchor"], label=upload.sha256[:16],
                                               media=Media(upload.sha256, upload.filename, entry["duration"], job),
                                               detail={"pass": used, "from_seconds": round(window[0], 1),
-                                                      "to_seconds": round(window[1], 1)})
+                                                      "to_seconds": round(window[1], 1)},
+                                              wanted=entry.get("wanted"))
         except DetectionError as exc:
             raise PipelineError(502, self.settings.redact(str(exc))) from None
         except Exception:
@@ -353,11 +364,11 @@ def build_result(entry: dict, cached: bool, timings: dict[str, int], filename: s
         "media_type": entry["media_type"],
         "duration_seconds": round(entry["duration"], 3),
         "anchor_seconds": entry["anchor"],
+        "keywords": entry.get("wanted"),
         "analyzed_from_seconds": round(min(p["start"] for p in parts), 3) if parts else None,
         "analyzed_to_seconds": round(max(p["start"] + p["duration"] for p in parts), 3) if parts else None,
         "analyzed_seconds": round(sum(p["duration"] for p in parts), 3),
         "analysis_limit_seconds": entry["limit"],
-        "analysis_step_seconds": entry["step"],
         "passes": detection["passes"],
         "program_start": detection["program_start"],
         "detection": {"status": detection["status"], "model": detection["model"]},

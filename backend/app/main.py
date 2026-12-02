@@ -22,7 +22,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from . import __version__, media
 from .config import Settings
 from .costs import CostTracker
-from .detector import ProgramStartDetector
+from .detector import MAX_WANTED_CHARS, ProgramStartDetector, wanted_show
 from .elevenlabs import Transcriber
 from .pipeline import AnalysisService, Job, PipelineError, build_result
 from .uploads import Upload, receive_upload
@@ -40,15 +40,24 @@ show itself begins.
 curl -X POST "$BASE_URL/v1/program-start" -H "X-API-Key: $API_KEY" -F "file=@recording.mp4"
 ```
 
-**Analysed around the announced start, step by step.** The recordings are made around the time the
-show was announced: by default that moment is the middle of the recording (`?anchor=<seconds>`
-overrides it). The `ANALYSIS_STEP_MINUTES` (15) of audio after it are extracted, transcribed with
-ElevenLabs Scribe v2 and read by Claude, which names the transcript line where the show begins. Only
-if the show is already under way there, or has not started, is the step before the anchor transcribed
-too and the whole transcript read again, within `ANALYSIS_MINUTES` (30) in total. The server then
-places the boundary at the silence measured in the audio between the last words before and the first
-words of the show, so the timestamp is exact rather than rounded to a sentence. Nothing beyond the
-analysed parts is ever uploaded or billed.
+**The whole recording is analysed.** Its audio is extracted, transcribed with ElevenLabs Scribe v2
+from the first second to the last, and read once by Claude, which names the transcript line where the
+show begins. The recordings are made around the time the show was announced: by default that moment
+is the middle of the recording (`?anchor=<seconds>` overrides it), and Claude is told it. The server
+then places the boundary at the silence measured in the audio between the last words before and the
+first words of the show, so the timestamp is exact rather than rounded to a sentence. Transcription
+is billed for the recording's full length. `ANALYSIS_MINUTES` (240) is only a safety ceiling: of a
+recording longer than that, that much around the announced start is analysed.
+
+**Say which show you want.** A recording often holds more than one programme (the news, then the
+show). Give `keywords` for the show to find (its name, genre, hosts) as a query parameter or as a
+form field next to `file`: Claude gets them with the transcript and reports only that show's start,
+never the start of another programme. Without keywords the show that begins around the announced
+time is reported.
+
+```bash
+curl -X POST "$BASE_URL/v1/program-start" -H "X-API-Key: $API_KEY" -F "file=@recording.mp4" -F "keywords=Игри на волята, реалити"
+```
 
 **Any device, any format.** Send `multipart/form-data` with a `file` field, or the raw bytes as the
 request body. Containers and codecs are detected from the content (MP4, MOV, MKV, WebM, AVI, MP3,
@@ -84,7 +93,10 @@ UPLOAD_BODY = {"requestBody": {"required": True, "content": {
     "multipart/form-data": {"schema": {
         "type": "object", "required": ["file"],
         "properties": {"file": {"type": "string", "format": "binary",
-                                "description": "Audio or video recording of a TV broadcast"}}}},
+                                "description": "Audio or video recording of a TV broadcast"},
+                       "keywords": {"type": "string", "maxLength": MAX_WANTED_CHARS,
+                                    "description": "Optional keywords for the show to find; the same as the "
+                                                   "`keywords` query parameter, which wins when both are sent"}}}},
     "application/octet-stream": {"schema": {"type": "string", "format": "binary",
                                             "description": "Raw file bytes; optionally name it with an X-Filename header"}},
 }}}
@@ -92,11 +104,11 @@ UPLOAD_BODY = {"requestBody": {"required": True, "content": {
 NDJSON_EXAMPLE = "\n".join(json.dumps(line, ensure_ascii=False) for line in (
     {"event": "accepted", "id": "9f2c…", "filename": "recording.mp4", "size_bytes": 1482110330},
     {"event": "progress", "stage": "extracting", "elapsed_seconds": 0.4},
-    {"event": "progress", "stage": "transcribing", "pass": 1, "from_seconds": 1200.0, "to_seconds": 2100.0,
-     "direction": "after", "anchor_seconds": 1200.0, "elapsed_seconds": 3.1},
-    {"event": "progress", "stage": "detecting", "pass": 1, "from_seconds": 1200.0, "to_seconds": 2100.0,
-     "elapsed_seconds": 41.0},
-    {"event": "result", "result": {"id": "9f2c…", "anchor_seconds": 1200.0, "analyzed_seconds": 900.0, "passes": 1,
+    {"event": "progress", "stage": "transcribing", "pass": 1, "from_seconds": 0.0, "to_seconds": 2400.0,
+     "elapsed_seconds": 3.1},
+    {"event": "progress", "stage": "detecting", "pass": 1, "from_seconds": 0.0, "to_seconds": 2400.0,
+     "elapsed_seconds": 95.0},
+    {"event": "result", "result": {"id": "9f2c…", "anchor_seconds": 1200.0, "analyzed_seconds": 2400.0, "passes": 1,
                                    "program_start": {"found": True, "status": "found", "seconds": 1277.27,
                                                      "timestamp": "00:21:17.270", "title": "Игри на волята",
                                                      "keywords": ["реалити", "оцеляване", "Арена", "Павел Николов"]}}},
@@ -105,11 +117,12 @@ NDJSON_EXAMPLE = "\n".join(json.dumps(line, ensure_ascii=False) for line in (
 
 # ----- response models ---------------------------------------------------------
 class ProgramStart(BaseModel):
-    found: bool = Field(description="True when the show begins within the analysed part.")
+    found: bool = Field(description="True when the show begins within the recording.")
     status: Literal["found", "already_running", "not_started", "no_speech"] = Field(
-        description="`found`: the start is in the analysed part. `already_running`: the show was already under way "
-                    "at `analyzed_from_seconds`, so it started earlier. `not_started`: no show begins by "
-                    "`analyzed_to_seconds`. `no_speech`: nothing to read.")
+        description="`found`: the start is in the recording. `already_running`: the show was already under way "
+                    "when the recording began (at `analyzed_from_seconds`), so it started earlier. `not_started`: "
+                    "the show does not begin before the recording ends (by `analyzed_to_seconds`). `no_speech`: "
+                    "nothing to read.")
     seconds: float | None = Field(description="When the show starts, in seconds from the start of the recording: "
                                               "the middle of the longest silence measured between the last words "
                                               "before it and its first line (0 when the recording opens with it).",
@@ -157,14 +170,22 @@ class AnalysisResult(BaseModel):
     duration_seconds: float | None = Field(description="The recording's real length, measured by decoding its audio.")
     anchor_seconds: float = Field(description="When the show was announced to start: the middle of the recording, "
                                               "or the `anchor` given with the request.")
-    analyzed_from_seconds: float | None = Field(description="Start of the analysed part of the recording.")
-    analyzed_to_seconds: float | None = Field(description="End of the analysed part of the recording.")
-    analyzed_seconds: float = Field(description="How much of the recording was transcribed and read: the step after "
-                                                "the anchor when the show starts in it, the step before it too "
-                                                "when needed.")
-    analysis_limit_seconds: int = Field(description="The most that is ever analysed (`ANALYSIS_MINUTES`).")
-    analysis_step_seconds: int = Field(description="The length of one transcription step (`ANALYSIS_STEP_MINUTES`).")
-    passes: int = Field(description="How many steps were transcribed and read.")
+    keywords: str | None = Field(None, description="The keywords for the show to find that were given with the "
+                                                   "request, as Claude received them; null when none were given "
+                                                   "and the show that begins around the announced time was looked "
+                                                   "for. Not to be "
+                                                   "confused with `program_start.keywords`, Claude's own "
+                                                   "description of what it found.")
+    analyzed_from_seconds: float | None = Field(description="Start of the analysed part: 0, the start of the "
+                                                            "recording, unless it is longer than the ceiling.")
+    analyzed_to_seconds: float | None = Field(description="End of the analysed part: the end of the recording, "
+                                                          "unless it is longer than the ceiling.")
+    analyzed_seconds: float = Field(description="How much was transcribed and read: the recording's whole length, "
+                                                "unless it is longer than the ceiling.")
+    analysis_limit_seconds: int = Field(description="The safety ceiling (`ANALYSIS_MINUTES`): of a longer recording "
+                                                    "only this much, around the announced start, is analysed.")
+    passes: int = Field(description="How many times the transcript was read: 1 (0 when there was nothing to "
+                                    "transcribe).")
     program_start: ProgramStart
     detection: Detection
     transcript: TranscriptInfo
@@ -179,8 +200,7 @@ class Processing(BaseModel):
     id: str
     status: Literal["processing"]
     stage: str = Field(description="queued, probing, extracting, transcribing or detecting; the last two carry "
-                                   "`pass`, `from_seconds` and `to_seconds` (transcribing also `direction`: "
-                                   "`after` or `before` the anchor)")
+                                   "`pass`, `from_seconds` and `to_seconds`")
     elapsed_seconds: float
 
 
@@ -193,8 +213,7 @@ class Health(BaseModel):
     auth_required: bool
     model: str = Field(description="The Claude model that reads the transcripts.")
     effort: str = Field(description="How much Claude may think per request (`ANTHROPIC_EFFORT`).")
-    analysis_minutes: int
-    analysis_step_minutes: int
+    analysis_minutes: int = Field(description="The safety ceiling: recordings up to this long are analysed whole.")
     limits: dict[str, int]
 
 
@@ -354,14 +373,25 @@ def create_app(settings: Settings | None = None, *, transcriber=None, detector=N
         anchor: float | None = Query(None, ge=0, description="When the show was announced to start, in seconds "
                                                              "from the start of the recording. Default: the middle "
                                                              "of the recording."),
+        keywords: str | None = Query(None, max_length=MAX_WANTED_CHARS, examples=["Игри на волята, реалити"],
+                                     description="Keywords for the show to find: its name, genre, topic, hosts. "
+                                                 "Claude gets them with the transcript and reports only that "
+                                                 "show's start, not the start of another programme in the "
+                                                 "recording (news, another show). May also be sent as a "
+                                                 "`keywords` form field next to `file`. Default: the show that "
+                                                 "begins around the announced time."),
     ):
-        """Transcribes the recording around the announced start, step by step, and asks Claude where the show begins.
+        """Transcribes the whole recording and asks Claude where the show begins.
 
-        The 15 minutes after the anchor come first; the 15 minutes before it are added only when the
-        show is already under way there or has not started. The result's `program_start` carries the
-        moment in seconds and as `HH:MM:SS.mmm`, the show's name and a few keywords; when `found` is
-        false, `status` says whether the show was already running at `analyzed_from_seconds` or had
-        not started by `analyzed_to_seconds`. `analyzed_seconds` and `passes` say how much was needed.
+        With `keywords`, only the show they describe counts: when another programme begins in the
+        recording and the wanted show does not, the answer is `not_started`, not that programme's
+        start. The same file with other keywords or another `anchor` is read again by Claude without
+        a new transcription.
+
+        The result's `program_start` carries the moment in seconds and as `HH:MM:SS.mmm`, the show's
+        name and a few keywords; when `found` is false, `status` says whether the show was already
+        running when the recording began or does not start before it ends. `analyzed_seconds` is how
+        much was transcribed: the recording's whole length.
 
         If Claude fails, the request answers 502; the paid transcription is kept, so uploading the
         same file again only repeats the Claude request.
@@ -373,10 +403,14 @@ def create_app(settings: Settings | None = None, *, transcriber=None, detector=N
         directory = settings.data_dir / "tmp" / uuid.uuid4().hex
         try:
             upload = await receive_upload(request, directory, settings.max_upload_bytes)
+            # The query parameter wins over the form field; blank keywords are no keywords.
+            wanted = wanted_show(keywords if keywords is not None else upload.keywords)
+            if wanted and len(wanted) > MAX_WANTED_CHARS:
+                raise HTTPException(422, f"The keywords are longer than {MAX_WANTED_CHARS} characters.")
         except BaseException:
             shutil.rmtree(directory, ignore_errors=True)
             raise
-        job = service.submit(upload, anchor)
+        job = service.submit(upload, anchor, wanted)
         if stream:
             return StreamingResponse(_events(job, upload), media_type="application/x-ndjson",
                                      headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -454,7 +488,6 @@ def create_app(settings: Settings | None = None, *, transcriber=None, detector=N
                 "anthropic_configured": settings.anthropic_configured,
                 "ffmpeg_available": ffmpeg, "auth_required": settings.auth_required,
                 "model": detector.model, "effort": detector.effort, "analysis_minutes": settings.analysis_minutes,
-                "analysis_step_minutes": service.step // 60,
                 "limits": {"max_upload_mb": settings.max_upload_mb,
                            "max_concurrent_jobs": settings.max_concurrent_jobs}}
 

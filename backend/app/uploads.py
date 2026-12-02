@@ -3,7 +3,8 @@
 Accepts ``multipart/form-data`` (the ``file`` field, or the first file part) or
 a raw request body of any other content type, e.g. ``curl --data-binary @clip.mp4``.
 Bytes are written exactly once, never fully buffered in memory, and oversized
-uploads are rejected as soon as they cross the limit.
+uploads are rejected as soon as they cross the limit. A multipart form may also
+carry a ``keywords`` text field (the show to find); every other field is ignored.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ class Upload:
     filename: str
     size: int
     sha256: str
+    keywords: str = ""   # the multipart form's ``keywords`` field, as sent
 
 
 def clean_filename(name: str) -> str:
@@ -75,10 +77,11 @@ async def receive_upload(request: Request, directory: Path, limit: int) -> Uploa
             raise HTTPException(400, "Invalid Content-Length header.") from None
     directory.mkdir(parents=True, exist_ok=True)
     sink = _Sink(directory / "upload", limit)
+    keywords = ""
     try:
         mime, options = parse_options_header(request.headers.get("content-type", ""))
         if mime == b"multipart/form-data":
-            filename = await _receive_multipart(request, sink, options.get(b"boundary"))
+            filename, keywords = await _receive_multipart(request, sink, options.get(b"boundary"))
         else:
             filename = request.headers.get("x-filename", "")
             try:  # headers arrive as Latin-1; a client may have sent raw UTF-8 bytes
@@ -94,14 +97,15 @@ async def receive_upload(request: Request, directory: Path, limit: int) -> Uploa
         sink.close()
     if sink.size == 0:
         raise HTTPException(400, "The uploaded file is empty.")
-    return Upload(sink.path, clean_filename(filename), sink.size, sink.digest.hexdigest())
+    return Upload(sink.path, clean_filename(filename), sink.size, sink.digest.hexdigest(), keywords)
 
 
-async def _receive_multipart(request: Request, sink: _Sink, boundary: bytes | None) -> str:
+async def _receive_multipart(request: Request, sink: _Sink, boundary: bytes | None) -> tuple[str, str]:
+    """(the file's name, the text of the ``keywords`` field or "")."""
     if not boundary:
         raise HTTPException(400, "The multipart request has no boundary.")
     part = {"headers": {}, "field": b"", "value": b"", "target": None}
-    state = {"found": False, "filename": "", "other": 0}
+    state = {"found": False, "filename": "", "other": 0, "keywords": b""}
 
     def on_part_begin():
         part.update(headers={}, field=b"", value=b"", target=None)
@@ -123,6 +127,9 @@ async def _receive_multipart(request: Request, sink: _Sink, boundary: bytes | No
             state["found"] = True
             state["filename"] = (filename or b"").decode("utf-8", "replace")
             part["target"] = "file"
+        elif name == b"keywords" and filename is None:
+            part["target"] = "keywords"
+            state["keywords"] = b""   # sent twice: the last one counts
 
     def on_part_data(data, start, end):
         if part["target"] == "file":
@@ -131,6 +138,8 @@ async def _receive_multipart(request: Request, sink: _Sink, boundary: bytes | No
             state["other"] += end - start
             if state["other"] > MAX_FIELD_BYTES:
                 raise HTTPException(413, "Too much form data besides the file.")
+            if part["target"] == "keywords":
+                state["keywords"] += data[start:end]
 
     def on_part_end():
         part["target"] = None
@@ -151,4 +160,4 @@ async def _receive_multipart(request: Request, sink: _Sink, boundary: bytes | No
         raise HTTPException(400, "The multipart upload is malformed.") from None
     if not state["found"]:
         raise HTTPException(400, 'Send the media as a multipart form field named "file".')
-    return state["filename"]
+    return state["filename"], state["keywords"].decode("utf-8", "replace")

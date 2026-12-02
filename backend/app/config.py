@@ -64,8 +64,7 @@ class Settings:
     anthropic_api_key: str = field(default="", repr=False)
     api_keys: tuple[str, ...] = field(default=(), repr=False)
     data_dir: Path = ROOT / "data"
-    analysis_minutes: int = 30              # at most this much of every recording is transcribed and analysed
-    analysis_step_minutes: int = 15         # first this much after the announced start; then this much before it if needed
+    analysis_minutes: int = 240             # a safety ceiling: recordings up to this long are transcribed whole
     transcription_language: str = "bul"     # ISO 639-3 code for Scribe, or "auto"
     anthropic_model: str = DEFAULT_MODEL    # must be in the price list (costs.py)
     anthropic_effort: str = DEFAULT_EFFORT  # how much Claude may think: low is cheapest, high most thorough
@@ -104,17 +103,14 @@ class Settings:
         effort = os.getenv("ANTHROPIC_EFFORT", "").strip().lower() or DEFAULT_EFFORT
         if effort not in EFFORTS:
             raise ValueError(f"ANTHROPIC_EFFORT must be one of: {', '.join(EFFORTS)}.")
-        minutes = _int("ANALYSIS_MINUTES", 30, 1, 240)
-        step = _int("ANALYSIS_STEP_MINUTES", min(15, minutes), 1, 240)
-        if step > minutes:
-            raise ValueError("ANALYSIS_STEP_MINUTES cannot be larger than ANALYSIS_MINUTES.")
+        # ANALYSIS_STEP_MINUTES from earlier versions is ignored: the recording is transcribed in one go.
+        minutes = _int("ANALYSIS_MINUTES", 240, 1, 240)
         return cls(
             elevenlabs_api_key=os.getenv("ELEVENLABS_API_KEY", "").strip(),
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY", "").strip(),
             api_keys=_list(os.getenv("API_KEYS", "") or os.getenv("API_KEY", "")),
             data_dir=_resolve(data_dir),
             analysis_minutes=minutes,
-            analysis_step_minutes=step,
             transcription_language=_language(os.getenv("TRANSCRIPTION_LANGUAGE", "bul")),
             anthropic_model=os.getenv("ANTHROPIC_MODEL", "").strip() or DEFAULT_MODEL,
             anthropic_effort=effort,
@@ -132,10 +128,6 @@ class Settings:
     @property
     def analysis_seconds(self) -> int:
         return self.analysis_minutes * 60
-
-    @property
-    def analysis_step_seconds(self) -> int:
-        return min(self.analysis_step_minutes, self.analysis_minutes) * 60
 
     @property
     def language_code(self) -> str | None:
